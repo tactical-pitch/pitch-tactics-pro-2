@@ -298,20 +298,60 @@ export async function generateRugbyPhase(
     `Generate 1 to 4 sequential animated beats for Phase ${req.phaseNumber}. Remember: NO forward passes when kind="pass", attacking Left->Right (+X), Home players 1..15 only.`,
   ].join('\n\n');
 
-  const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
-    input: userPrompt,
-    system_instruction: SYSTEM_INSTRUCTION,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: PHASE_RESPONSE_SCHEMA,
-    },
-    generation_config: {
-      thinking_level: 'low',
-    },
-  });
+  const isQuotaError = (err: unknown): boolean => {
+    const status = (err as { status?: number; code?: number } | null)?.status;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return status === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota|rate[\s-]?limit/i.test(msg);
+  };
+
+  const isTransientError = (err: unknown): boolean => {
+    const status = (err as { status?: number } | null)?.status;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return status === 503 || status === 500 || /\b503\b|UNAVAILABLE|overloaded/i.test(msg);
+  };
+
+  const createWithModel = (model: 'gemini-helium' | 'gemini-3.5-flash-lite') =>
+    ai.interactions.create({
+      model,
+      input: userPrompt,
+      system_instruction: SYSTEM_INSTRUCTION,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: PHASE_RESPONSE_SCHEMA,
+      },
+      generation_config: {
+        thinking_level: model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low',
+      },
+    });
+
+  let interaction;
+  try {
+    interaction = await createWithModel('gemini-helium');
+  } catch (primaryErr) {
+    if (isQuotaError(primaryErr) || isTransientError(primaryErr)) {
+      console.warn(
+        'Primary model (gemini-helium) unavailable or rate-limited; trying gemini-3.5-flash-lite.',
+        primaryErr instanceof Error ? primaryErr.message : primaryErr,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      try {
+        interaction = await createWithModel('gemini-3.5-flash-lite');
+      } catch (fallbackErr) {
+        if (isQuotaError(fallbackErr)) {
+          const limitErr = new Error(
+            "Gemini's free-tier usage limit has been reached for your API key. Please wait a minute and try again, or enable billing on your Gemini API key in Google AI Studio to unlock higher limits.",
+          ) as Error & { status?: number };
+          limitErr.status = 429;
+          throw limitErr;
+        }
+        throw fallbackErr;
+      }
+    } else {
+      throw primaryErr;
+    }
+  }
 
   const rawText = interaction.output_text?.trim();
   if (!rawText) {

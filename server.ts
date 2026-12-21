@@ -79,8 +79,13 @@ async function startServer() {
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to generate phase.';
+      const errStatus = (err as { status?: number } | null)?.status;
       console.error('Play phase generation error:', err);
-      const status = msg.includes('GEMINI_API_KEY') ? 503 : 500;
+      const status = msg.includes('GEMINI_API_KEY')
+        ? 503
+        : errStatus === 429 || /RESOURCE_EXHAUSTED|usage limit/i.test(msg)
+          ? 429
+          : 500;
       res.status(status).json({ error: msg });
     }
   });

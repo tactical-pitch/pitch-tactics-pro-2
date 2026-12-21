@@ -357,7 +357,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   // Voice instruction (built-in browser speech recognition) state
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
-  const [autoBuildAfterVoice, setAutoBuildAfterVoice] = useState(true);
+  const [autoBuildAfterVoice, setAutoBuildAfterVoice] = useState(false);
   const [voiceAppendMode, setVoiceAppendMode] = useState(false);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
