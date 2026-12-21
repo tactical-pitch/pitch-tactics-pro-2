@@ -61,6 +61,53 @@ interface PlayDesignerModalProps {
 
 type DesignerView = 'setup' | 'design' | 'saved';
 type PrimaryPhase = 'scrum' | 'lineout' | 'restart' | 'open_play';
+
+interface BrowserSpeechRecognitionAlternative {
+  transcript: string;
+  confidence: number;
+}
+
+interface BrowserSpeechRecognitionResult {
+  isFinal: boolean;
+  length: number;
+  [index: number]: BrowserSpeechRecognitionAlternative;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: BrowserSpeechRecognitionResult;
+  };
+}
+
+interface BrowserSpeechRecognitionErrorEvent {
+  error: string;
+  message?: string;
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((ev: BrowserSpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: BrowserSpeechRecognitionCtor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
 type RestartVariant = 'kickoff' | 'dropout_22' | 'dropout_goalline';
 type FieldSide = 'left' | 'middle' | 'right';
 
@@ -307,11 +354,9 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const [reviewModalPlay, setReviewModalPlay] = useState<TacticalPlay | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TacticalPlay | null>(null);
 
-  // Voice instruction recorder state
+  // Voice instruction (built-in browser speech recognition) state
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
-  const [isTranscribingVoice, setIsTranscribingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
-  const [voiceLevel, setVoiceLevel] = useState(0);
   const [autoBuildAfterVoice, setAutoBuildAfterVoice] = useState(true);
   const [voiceAppendMode, setVoiceAppendMode] = useState(false);
 
@@ -319,15 +364,15 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const designCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ kind: 'player' | 'ball'; id?: string } | null>(null);
   const arrowDraftRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const voiceMimeRef = useRef<string>('audio/webm');
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const voiceTimerRef = useRef<number | null>(null);
-  const voiceAudioCtxRef = useRef<AudioContext | null>(null);
-  const voiceLevelRafRef = useRef<number | null>(null);
   const voiceTargetPhaseIdxRef = useRef<number>(0);
-  const cancelTranscribeRef = useRef<boolean>(false);
+  const originalTranscriptRef = useRef<string>('');
+  const baseTranscriptRef = useRef<string>('');
+  const latestFullTextRef = useRef<string>('');
+  const cancelSpeechRef = useRef<boolean>(false);
+  const hadSpeechErrorRef = useRef<boolean>(false);
+  const manualStopRef = useRef<boolean>(false);
   const phasesRef = useRef<PhaseDraft[]>(phases);
   const autoBuildRef = useRef<boolean>(autoBuildAfterVoice);
   const voiceAppendRef = useRef<boolean>(voiceAppendMode);
@@ -657,65 +702,22 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       window.clearInterval(voiceTimerRef.current);
       voiceTimerRef.current = null;
     }
-    if (voiceLevelRafRef.current !== null) {
-      cancelAnimationFrame(voiceLevelRafRef.current);
-      voiceLevelRafRef.current = null;
-    }
-    if (voiceAudioCtxRef.current) {
-      voiceAudioCtxRef.current.close().catch(() => {});
-      voiceAudioCtxRef.current = null;
-    }
-    if (mediaStreamRef.current) {
-      for (const track of mediaStreamRef.current.getTracks()) {
-        track.stop();
-      }
-      mediaStreamRef.current = null;
-    }
-    setVoiceLevel(0);
   };
 
   useEffect(() => {
     return () => {
-      cancelTranscribeRef.current = true;
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      cancelSpeechRef.current = true;
+      if (recognitionRef.current) {
         try {
-          mediaRecorderRef.current.stop();
+          recognitionRef.current.abort();
         } catch {
           // ignore cleanup errors
         }
+        recognitionRef.current = null;
       }
       teardownVoiceResources();
     };
   }, []);
-
-  const pickSupportedAudioMimeType = (): string => {
-    if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) {
-      return '';
-    }
-    const candidates = [
-      'audio/webm;codecs=opus',
-      'audio/webm',
-      'audio/mp4',
-      'audio/ogg;codecs=opus',
-      'audio/ogg',
-    ];
-    for (const mime of candidates) {
-      if (MediaRecorder.isTypeSupported(mime)) return mime;
-    }
-    return '';
-  };
-
-  const blobToBase64 = (blob: Blob): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const res = typeof reader.result === 'string' ? reader.result : '';
-        const idx = res.indexOf(',');
-        resolve(idx >= 0 ? res.slice(idx + 1) : res);
-      };
-      reader.onerror = () => reject(new Error('Could not read recorded audio.'));
-      reader.readAsDataURL(blob);
-    });
 
   const handleGeneratePhase = async (descriptionOverride?: string, targetPhaseIdx?: number) => {
     const idxToBuild = targetPhaseIdx ?? activePhaseIdx;
@@ -811,122 +813,113 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     }
   };
 
-  const handleStartVoiceRecording = async () => {
-    if (isRecordingVoice || isTranscribingVoice || generating) return;
+  const handleStartVoiceRecording = () => {
+    if (isRecordingVoice || generating) return;
     setGenError(null);
 
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === 'undefined'
-    ) {
+    const SpeechRecognitionCtor = getSpeechRecognitionCtor();
+    if (!SpeechRecognitionCtor) {
       setGenError(
-        'Voice recording is not supported in this browser. Switch to Describe or By Player to type.',
+        'Built-in speech recognition is not available in this browser. Use Chrome, Edge, or Safari—or switch to Type / By Player.',
       );
       return;
     }
 
+    const targetIdx = activePhaseIdx;
+    const rawExisting = phasesRef.current[targetIdx]?.description ?? '';
+    const trimmedExisting = rawExisting.trim();
+    const baseText = voiceAppendRef.current && trimmedExisting ? trimmedExisting : '';
+
+    voiceTargetPhaseIdxRef.current = targetIdx;
+    originalTranscriptRef.current = rawExisting;
+    baseTranscriptRef.current = baseText;
+    latestFullTextRef.current = baseText;
+    cancelSpeechRef.current = false;
+    hadSpeechErrorRef.current = false;
+    manualStopRef.current = false;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      voiceTargetPhaseIdxRef.current = activePhaseIdx;
-      cancelTranscribeRef.current = false;
-      audioChunksRef.current = [];
+      const recognition = new SpeechRecognitionCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
 
-      const mimeType = pickSupportedAudioMimeType();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-      voiceMimeRef.current = recorder.mimeType || mimeType || 'audio/webm';
-      mediaRecorderRef.current = recorder;
-
-      // Live mic level bar so coaches see Android/phone audio working immediately.
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          voiceAudioCtxRef.current = ctx;
-          const src = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 256;
-          src.connect(analyser);
-          const dataArr = new Uint8Array(analyser.frequencyBinCount);
-          const tick = () => {
-            analyser.getByteFrequencyData(dataArr);
-            let sum = 0;
-            for (let k = 0; k < dataArr.length; k++) sum += dataArr[k];
-            const avg = sum / Math.max(1, dataArr.length);
-            setVoiceLevel(Math.min(1, avg / 75));
-            voiceLevelRafRef.current = requestAnimationFrame(tick);
-          };
-          voiceLevelRafRef.current = requestAnimationFrame(tick);
+      // Build the full transcript from index 0 on every event to avoid duplicate
+      // segments emitted by Android Chrome when using incremental resultIndex.
+      recognition.onresult = (ev) => {
+        const finalParts: string[] = [];
+        const interimParts: string[] = [];
+        for (let i = 0; i < ev.results.length; i++) {
+          const result = ev.results[i];
+          const alt = result?.[0];
+          const chunk = alt?.transcript?.trim() ?? '';
+          if (!chunk) continue;
+          if (result.isFinal) {
+            finalParts.push(chunk);
+          } else {
+            interimParts.push(chunk);
+          }
         }
-      } catch {
-        // Optional level meter failure shouldn't block recording
-      }
+        const spoken = [...finalParts, ...interimParts].join(' ').replace(/\s+/g, ' ').trim();
+        const full = [baseTranscriptRef.current, spoken].filter(Boolean).join(' ').trim();
+        latestFullTextRef.current = full;
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          audioChunksRef.current.push(ev.data);
-        }
+        setPhases((prev) =>
+          prev.map((ph, idx) => (idx === targetIdx ? { ...ph, description: full } : ph)),
+        );
       };
 
-      recorder.onstop = async () => {
-        const chunks = audioChunksRef.current;
-        const mime = voiceMimeRef.current || 'audio/webm';
-        const targetIdx = voiceTargetPhaseIdxRef.current;
-        audioChunksRef.current = [];
-        mediaRecorderRef.current = null;
-        teardownVoiceResources();
-        setIsRecordingVoice(false);
+      recognition.onerror = (ev) => {
+        if (cancelSpeechRef.current) return;
+        const code = ev.error;
+        if (code === 'aborted' && manualStopRef.current) return;
 
-        if (cancelTranscribeRef.current || chunks.length === 0) return;
-
-        const blob = new Blob(chunks, { type: mime });
-        if (blob.size < 400) {
-          setGenError('Recording was too short. Hold Record for a moment and describe the phase.');
+        const captured = latestFullTextRef.current.trim();
+        const hasNewSpeech = captured.length > 0 && captured !== baseTranscriptRef.current.trim();
+        if (code === 'no-speech' && hasNewSpeech) {
           return;
         }
 
-        setIsTranscribingVoice(true);
-        try {
-          const audioBase64 = await blobToBase64(blob);
-          const res = await fetch('/api/plays/transcribe-voice', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              audioBase64,
-              mimeType: mime,
-              phaseNumber: targetIdx + 1,
-            }),
-          });
-          const data = (await res.json()) as { transcript?: string; error?: string };
-          if (!res.ok || !data.transcript?.trim()) {
-            throw new Error(data.error || 'Could not transcribe voice recording.');
-          }
-          const spoken = data.transcript.trim();
-          const prevText = (phasesRef.current[targetIdx]?.description ?? '').trim();
-          const mergedText =
-            voiceAppendRef.current && prevText ? `${prevText} ${spoken}` : spoken;
-
-          setPhases((prev) =>
-            prev.map((ph, idx) => (idx === targetIdx ? { ...ph, description: mergedText } : ph)),
+        hadSpeechErrorRef.current = true;
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setGenError(
+            'Microphone permission denied. Allow mic access in your browser settings to use Voice mode.',
           );
-          notify(`Phase ${targetIdx + 1} voice note transcribed`);
-
-          if (autoBuildRef.current) {
-            await handleGeneratePhase(mergedText, targetIdx);
-          }
-        } catch (err) {
-          setGenError(err instanceof Error ? err.message : 'Voice transcription failed.');
-        } finally {
-          setIsTranscribingVoice(false);
+        } else if (code === 'no-speech') {
+          setGenError('No speech heard. Tap Record and speak clearly close to your phone.');
+        } else if (code === 'network') {
+          setGenError('Browser speech recognition needs an internet connection on this device.');
+        } else if (code === 'audio-capture') {
+          setGenError('No microphone detected. Check that another app is not using your mic.');
+        } else if (code === 'aborted') {
+          setGenError('Voice listening stopped unexpectedly. Tap Record to try again.');
+        } else {
+          setGenError('Could not hear clear instructions. Tap Record to try again.');
         }
       };
 
-      recorder.start(250);
+      recognition.onend = () => {
+        teardownVoiceResources();
+        recognitionRef.current = null;
+        setIsRecordingVoice(false);
+
+        if (cancelSpeechRef.current) return;
+
+        const captured = latestFullTextRef.current.trim();
+        const hasNewSpeech = captured.length > 0 && captured !== baseTranscriptRef.current.trim();
+
+        if (!hadSpeechErrorRef.current && captured) {
+          if (hasNewSpeech) {
+            notify(`Phase ${targetIdx + 1} voice note ready`);
+          }
+          if (autoBuildRef.current && (hasNewSpeech || manualStopRef.current)) {
+            void handleGeneratePhase(captured, targetIdx);
+          }
+        }
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
       setVoiceSeconds(0);
       setIsRecordingVoice(true);
       voiceTimerRef.current = window.setInterval(() => {
@@ -934,6 +927,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       }, 1000);
     } catch {
       teardownVoiceResources();
+      recognitionRef.current = null;
       setIsRecordingVoice(false);
       setGenError(
         'Microphone permission denied. Allow mic access in your browser settings to use Voice mode.',
@@ -942,12 +936,14 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   };
 
   const handleStopVoiceRecording = () => {
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
+    manualStopRef.current = true;
+    const rec = recognitionRef.current;
+    if (rec) {
       try {
         rec.stop();
       } catch {
         teardownVoiceResources();
+        recognitionRef.current = null;
         setIsRecordingVoice(false);
       }
     } else {
@@ -957,19 +953,23 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   };
 
   const handleCancelVoiceRecording = () => {
-    cancelTranscribeRef.current = true;
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
+    cancelSpeechRef.current = true;
+    const targetIdx = voiceTargetPhaseIdxRef.current;
+    const restoredText = originalTranscriptRef.current;
+    const rec = recognitionRef.current;
+    if (rec) {
       try {
-        rec.stop();
+        rec.abort();
       } catch {
-        teardownVoiceResources();
-        setIsRecordingVoice(false);
+        // ignore abort errors
       }
-    } else {
-      teardownVoiceResources();
-      setIsRecordingVoice(false);
+      recognitionRef.current = null;
     }
+    teardownVoiceResources();
+    setIsRecordingVoice(false);
+    setPhases((prev) =>
+      prev.map((ph, idx) => (idx === targetIdx ? { ...ph, description: restoredText } : ph)),
+    );
   };
 
   const handleAddPhase = (preferredMode?: 'text' | 'voice' | 'players') => {
@@ -2129,7 +2129,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                               className="flex-1 min-h-11 px-3 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
                             >
                               <Square className="w-3.5 h-3.5 fill-current" />
-                              <span>Stop &amp; Transcribe</span>
+                              <span>{autoBuildAfterVoice ? 'Stop & Build' : 'Stop Listening'}</span>
                             </button>
                             <button
                               type="button"
@@ -2142,35 +2142,38 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         ) : (
                           <button
                             type="button"
-                            disabled={isTranscribingVoice || generating}
+                            disabled={generating}
                             onClick={handleStartVoiceRecording}
                             className="w-full min-h-11 px-3 rounded-xl bg-[#EBF4FE] hover:bg-[#DBEAFE] border border-[#62A9F1] disabled:opacity-55 text-[#0F172A] text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
                           >
-                            {isTranscribingVoice ? (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin text-[#1A6FC4]" />
-                                <span>Transcribing voice…</span>
-                              </>
-                            ) : (
-                              <>
-                                <Mic className="w-4 h-4 text-[#1A6FC4]" />
-                                <span>
-                                  {activePhase.description.trim()
-                                    ? `Record Phase ${activePhaseIdx + 1} Again`
-                                    : `Record Phase ${activePhaseIdx + 1}`}
-                                </span>
-                              </>
-                            )}
+                            <Mic className="w-4 h-4 text-[#1A6FC4]" />
+                            <span>
+                              {activePhase.description.trim()
+                                ? `Record Phase ${activePhaseIdx + 1} Again`
+                                : `Record Phase ${activePhaseIdx + 1}`}
+                            </span>
                           </button>
                         )}
                       </div>
 
                       {isRecordingVoice && (
-                        <div className="w-full h-2 rounded-full bg-[#E2E8F0] overflow-hidden">
-                          <div
-                            className="h-full bg-[#DC2626] transition-[width] duration-75 rounded-full"
-                            style={{ width: `${Math.max(8, Math.round(voiceLevel * 100))}%` }}
-                          />
+                        <div
+                          className="flex items-center justify-center gap-1 py-1.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA]"
+                          aria-live="polite"
+                        >
+                          {[0, 150, 300, 150, 0].map((delay, i) => (
+                            <span
+                              key={i}
+                              className="w-1 rounded-full bg-[#DC2626] animate-pulse"
+                              style={{
+                                height: i === 2 ? '16px' : i === 1 || i === 3 ? '12px' : '8px',
+                                animationDelay: `${delay}ms`,
+                              }}
+                            />
+                          ))}
+                          <span className="ml-1.5 text-[11px] font-semibold text-[#B91C1C]">
+                            Listening live on your device…
+                          </span>
                         </div>
                       )}
 
@@ -2309,7 +2312,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 <div className="flex flex-col gap-2">
                   <button
                     type="button"
-                    disabled={generating || isRecordingVoice || isTranscribingVoice}
+                    disabled={generating || isRecordingVoice}
                     onClick={() => handleGeneratePhase()}
                     className="w-full h-10 rounded-xl bg-[#181818] hover:bg-[#0D0D0D] disabled:opacity-60 text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
                   >
