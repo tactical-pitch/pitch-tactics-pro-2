@@ -7,7 +7,11 @@ import dotenv from 'dotenv';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import { RoomManager } from './server/roomManager.ts';
-import { generateRugbyPhase, type GeneratePhaseRequest } from './server/playGenerator.ts';
+import {
+  generateRugbyPhase,
+  transcribeCoachVoice,
+  type GeneratePhaseRequest,
+} from './server/playGenerator.ts';
 import type { ClientMessage } from './src/shared/types.ts';
 
 dotenv.config();
@@ -20,7 +24,7 @@ const IS_PROD = process.env['NODE_ENV'] === 'production';
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '12mb' }));
 
   const roomManager = new RoomManager();
   roomManager.start();
@@ -80,6 +84,34 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to generate phase.';
       console.error('Play phase generation error:', err);
+      const status = msg.includes('GEMINI_API_KEY') ? 503 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/plays/transcribe-voice', async (req, res) => {
+    try {
+      const body = req.body as
+        | { audioBase64?: unknown; mimeType?: unknown; phaseNumber?: unknown }
+        | undefined;
+      if (!body || typeof body.audioBase64 !== 'string' || !body.audioBase64.trim()) {
+        res.status(400).json({ error: 'Missing recorded audio clip.' });
+        return;
+      }
+
+      const result = await transcribeCoachVoice({
+        audioBase64: body.audioBase64,
+        mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+        phaseNumber:
+          Number.isFinite(Number(body.phaseNumber)) && Number(body.phaseNumber) >= 1
+            ? Math.round(Number(body.phaseNumber))
+            : undefined,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to transcribe voice note.';
+      console.error('Play voice transcription error:', err);
       const status = msg.includes('GEMINI_API_KEY') ? 503 : 500;
       res.status(status).json({ error: msg });
     }

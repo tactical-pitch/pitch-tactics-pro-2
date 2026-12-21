@@ -269,6 +269,7 @@ export default function App() {
             connected={controllerSocket.connected}
             send={controllerSocket.send}
             onLeave={() => controllerSocket.resetSession()}
+            onOpenDesigner={() => setPlayDesignerOpen(true)}
             registerRtcHandler={registerRtcHandler}
             registerVoiceChunkHandler={registerVoiceChunkHandler}
           />
@@ -306,7 +307,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
       {/* Clean 3-Zone White Studio Top Bar */}
-      <header className="flex items-center justify-between gap-6 px-6 py-2.5 bg-white border-b border-[#E2E8F0] shrink-0">
+      <header className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 px-3 sm:px-6 py-2.5 bg-white border-b border-[#E2E8F0] shrink-0">
         {/* Zone 1: CN Business Logo Anchor */}
         <div className="flex items-center whitespace-nowrap shrink-0">
           <div className="bg-[#181818] px-3 py-1.5 rounded-xl flex items-center shadow-[0_1px_2px_rgba(15,23,42,0.12)]">
@@ -321,7 +322,7 @@ export default function App() {
         {/* Zone 2: View Mode Segmented Control */}
         <nav
           aria-label="Preview Layout"
-          className="flex items-center gap-1 p-1 rounded-xl bg-[#F1F5F9] shrink-0"
+          className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#F1F5F9]"
         >
           <button
             type="button"
@@ -362,7 +363,7 @@ export default function App() {
         </nav>
 
         {/* Zone 3: Primary Actions (Play Designer, Cast to Screen & Copy Team Join Link) */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setPlayDesignerOpen(true)}
@@ -461,6 +462,7 @@ export default function App() {
                     compactFrame
                     send={controllerSocket.send}
                     onLeave={() => controllerSocket.resetSession()}
+                    onOpenDesigner={() => setPlayDesignerOpen(true)}
                     registerRtcHandler={registerRtcHandler}
                     registerVoiceChunkHandler={registerVoiceChunkHandler}
                   />

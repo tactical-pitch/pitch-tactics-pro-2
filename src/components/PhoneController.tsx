@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   Volume2,
   VolumeX,
+  Wand2,
 } from 'lucide-react';
 import { useScreenCast } from '../hooks/useScreenCast';
 import { playTacticalSound, SquadVoiceManager, unlockAudio } from '../lib/audio';
@@ -33,6 +34,7 @@ interface PhoneControllerProps {
   compactFrame?: boolean;
   send: (msg: ClientMessage) => void;
   onLeave: () => void;
+  onOpenDesigner?: () => void;
   registerRtcHandler?: (handler: (fromClientId: string, signal: unknown) => void) => void;
   registerVoiceChunkHandler?: (
     handler: (fromClientId: string, sampleRate: number, pcmBase64: string) => void,
@@ -47,6 +49,7 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
   compactFrame = false,
   send,
   onLeave,
+  onOpenDesigner,
   registerRtcHandler,
   registerVoiceChunkHandler,
 }) => {
@@ -412,8 +415,8 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
       )}
 
       {/* Top Compact White Header Strip (CN obsidian logo square) */}
-      <div className="flex items-center justify-between gap-2 px-2.5 sm:px-3 py-1.5 bg-white border-b border-[#E2E8F0] shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 sm:px-3 py-1.5 bg-white border-b border-[#E2E8F0] shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
           <img
             src="/assets/aistudio/coach_neps_logo_51f620c7.png"
             alt="Pitch Tactics Pro"
@@ -455,7 +458,7 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
           <select
             aria-label="Select jersey"
             value={currentJerseyValue}
@@ -549,6 +552,22 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
             <BookOpen className={`w-3.5 h-3.5 ${playsDrawerOpen ? 'text-[#0D0D0D]' : 'text-[#1A6FC4]'}`} />
             <span className="hidden sm:inline">Plays</span>
           </button>
+
+          {role === 'coach' && onOpenDesigner && (
+            <button
+              type="button"
+              onClick={() => {
+                unlockAudio();
+                onOpenDesigner();
+              }}
+              title="Open Play Designer"
+              aria-label="Open Play Designer"
+              className="h-9 px-2.5 rounded-xl border border-[#CBD5E1] hover:border-[#62A9F1] bg-white hover:bg-[#EBF4FE] text-[#0F172A] text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
+            >
+              <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4]" />
+              <span className="hidden sm:inline">Designer</span>
+            </button>
+          )}
 
           {role === 'coach' && (
             <>

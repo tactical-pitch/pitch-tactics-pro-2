@@ -8,12 +8,14 @@ import {
   Hand,
   Link2,
   Loader2,
+  Mic,
   Pause,
   Play,
   Plus,
   Radio,
   RotateCcw,
   Save,
+  Square,
   Trash2,
   Undo2,
   Wand2,
@@ -98,7 +100,7 @@ const DRAW_COLORS: DrawingColor[] = ['#FACC15', '#62A9F1', '#FFFFFF'];
 
 interface PhaseDraft {
   id: string;
-  mode: 'text' | 'players';
+  mode: 'text' | 'voice' | 'players';
   description: string;
   playerInstructions: Record<string, string>;
   autoFillUnmentioned: boolean;
@@ -305,10 +307,40 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const [reviewModalPlay, setReviewModalPlay] = useState<TacticalPlay | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TacticalPlay | null>(null);
 
+  // Voice instruction recorder state
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [isTranscribingVoice, setIsTranscribingVoice] = useState(false);
+  const [voiceSeconds, setVoiceSeconds] = useState(0);
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [autoBuildAfterVoice, setAutoBuildAfterVoice] = useState(true);
+  const [voiceAppendMode, setVoiceAppendMode] = useState(false);
+
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const designCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ kind: 'player' | 'ball'; id?: string } | null>(null);
   const arrowDraftRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const voiceMimeRef = useRef<string>('audio/webm');
+  const voiceTimerRef = useRef<number | null>(null);
+  const voiceAudioCtxRef = useRef<AudioContext | null>(null);
+  const voiceLevelRafRef = useRef<number | null>(null);
+  const voiceTargetPhaseIdxRef = useRef<number>(0);
+  const cancelTranscribeRef = useRef<boolean>(false);
+  const phasesRef = useRef<PhaseDraft[]>(phases);
+  const autoBuildRef = useRef<boolean>(autoBuildAfterVoice);
+  const voiceAppendRef = useRef<boolean>(voiceAppendMode);
+
+  useEffect(() => {
+    phasesRef.current = phases;
+  }, [phases]);
+  useEffect(() => {
+    autoBuildRef.current = autoBuildAfterVoice;
+  }, [autoBuildAfterVoice]);
+  useEffect(() => {
+    voiceAppendRef.current = voiceAppendMode;
+  }, [voiceAppendMode]);
 
   const activeFormation = useMemo(
     () => deriveFormation(phase, restartVariant, fieldSide),
@@ -620,24 +652,99 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     setPhases((prev) => prev.map((ph, idx) => (idx === activePhaseIdx ? updater(ph) : ph)));
   };
 
-  const handleGeneratePhase = async () => {
-    if (!activePhase || generating) return;
+  const teardownVoiceResources = () => {
+    if (voiceTimerRef.current !== null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+    if (voiceLevelRafRef.current !== null) {
+      cancelAnimationFrame(voiceLevelRafRef.current);
+      voiceLevelRafRef.current = null;
+    }
+    if (voiceAudioCtxRef.current) {
+      voiceAudioCtxRef.current.close().catch(() => {});
+      voiceAudioCtxRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+    setVoiceLevel(0);
+  };
+
+  useEffect(() => {
+    return () => {
+      cancelTranscribeRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      teardownVoiceResources();
+    };
+  }, []);
+
+  const pickSupportedAudioMimeType = (): string => {
+    if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) {
+      return '';
+    }
+    const candidates = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/mp4',
+      'audio/ogg;codecs=opus',
+      'audio/ogg',
+    ];
+    for (const mime of candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    }
+    return '';
+  };
+
+  const blobToBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = typeof reader.result === 'string' ? reader.result : '';
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('Could not read recorded audio.'));
+      reader.readAsDataURL(blob);
+    });
+
+  const handleGeneratePhase = async (descriptionOverride?: string, targetPhaseIdx?: number) => {
+    const idxToBuild = targetPhaseIdx ?? activePhaseIdx;
+    const targetPhase = phases[idxToBuild];
+    if (!targetPhase || generating) return;
     setGenError(null);
 
-    if (activePhase.mode === 'text' && !activePhase.description.trim()) {
-      setGenError('Describe what happens in this phase before generating.');
+    const effectiveDesc =
+      descriptionOverride !== undefined ? descriptionOverride : targetPhase.description;
+    const apiMode: 'text' | 'players' = targetPhase.mode === 'players' ? 'players' : 'text';
+
+    if (apiMode === 'text' && !effectiveDesc.trim()) {
+      setGenError(
+        targetPhase.mode === 'voice'
+          ? 'Record your voice instructions (or type a transcript) before generating.'
+          : 'Describe what happens in this phase before generating.',
+      );
       return;
     }
     if (
-      activePhase.mode === 'players' &&
-      !activePhase.description.trim() &&
-      !Object.values(activePhase.playerInstructions).some((v) => v.trim().length > 0)
+      apiMode === 'players' &&
+      !effectiveDesc.trim() &&
+      !Object.values(targetPhase.playerInstructions).some((v) => v.trim().length > 0)
     ) {
       setGenError('Enter an instruction for at least one player (or add a phase cue).');
       return;
     }
 
-    const prevStep = getPreviousStepForPhase(activePhaseIdx);
+    const prevStep = getPreviousStepForPhase(idxToBuild);
     setGenerating(true);
     setIsPlaying(false);
     setPlayTime(0);
@@ -650,11 +757,11 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
           formation: effectiveConfig.formation,
           zone: effectiveConfig.zone,
           lineoutOrder: phase === 'lineout' ? lineoutOrder : undefined,
-          phaseNumber: activePhaseIdx + 1,
-          mode: activePhase.mode,
-          description: activePhase.description,
-          playerInstructions: activePhase.playerInstructions,
-          autoFillUnmentioned: activePhase.autoFillUnmentioned,
+          phaseNumber: idxToBuild + 1,
+          mode: apiMode,
+          description: effectiveDesc,
+          playerInstructions: targetPhase.playerInstructions,
+          autoFillUnmentioned: targetPhase.autoFillUnmentioned,
           previousStep: {
             players: prevStep.players,
             ball: prevStep.ball,
@@ -676,17 +783,24 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       }
 
       const generated = data.steps;
-      updateActivePhase((ph) => ({
-        ...ph,
-        steps: generated,
-        rationale: data.rationale ?? '',
-        corrections: Array.isArray(data.corrections) ? data.corrections : [],
-      }));
+      setPhases((prev) =>
+        prev.map((ph, idx) =>
+          idx === idxToBuild
+            ? {
+                ...ph,
+                description: effectiveDesc,
+                steps: generated,
+                rationale: data.rationale ?? '',
+                corrections: Array.isArray(data.corrections) ? data.corrections : [],
+              }
+            : ph,
+        ),
+      );
 
-      const firstBeatFlatIdx = getFlatStartIdxForPhase(activePhaseIdx);
+      const firstBeatFlatIdx = getFlatStartIdxForPhase(idxToBuild);
       setActiveFlatStepIdx(firstBeatFlatIdx + generated.length - 1);
       notify(
-        `Phase ${activePhaseIdx + 1} generated (${generated.length} beat${
+        `Phase ${idxToBuild + 1} generated (${generated.length} beat${
           generated.length === 1 ? '' : 's'
         })`,
       );
@@ -697,9 +811,176 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     }
   };
 
-  const handleAddPhase = () => {
+  const handleStartVoiceRecording = async () => {
+    if (isRecordingVoice || isTranscribingVoice || generating) return;
+    setGenError(null);
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setGenError(
+        'Voice recording is not supported in this browser. Switch to Describe or By Player to type.',
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      voiceTargetPhaseIdxRef.current = activePhaseIdx;
+      cancelTranscribeRef.current = false;
+      audioChunksRef.current = [];
+
+      const mimeType = pickSupportedAudioMimeType();
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      voiceMimeRef.current = recorder.mimeType || mimeType || 'audio/webm';
+      mediaRecorderRef.current = recorder;
+
+      // Live mic level bar so coaches see Android/phone audio working immediately.
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          voiceAudioCtxRef.current = ctx;
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          const dataArr = new Uint8Array(analyser.frequencyBinCount);
+          const tick = () => {
+            analyser.getByteFrequencyData(dataArr);
+            let sum = 0;
+            for (let k = 0; k < dataArr.length; k++) sum += dataArr[k];
+            const avg = sum / Math.max(1, dataArr.length);
+            setVoiceLevel(Math.min(1, avg / 75));
+            voiceLevelRafRef.current = requestAnimationFrame(tick);
+          };
+          voiceLevelRafRef.current = requestAnimationFrame(tick);
+        }
+      } catch {
+        // Optional level meter failure shouldn't block recording
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const chunks = audioChunksRef.current;
+        const mime = voiceMimeRef.current || 'audio/webm';
+        const targetIdx = voiceTargetPhaseIdxRef.current;
+        audioChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        teardownVoiceResources();
+        setIsRecordingVoice(false);
+
+        if (cancelTranscribeRef.current || chunks.length === 0) return;
+
+        const blob = new Blob(chunks, { type: mime });
+        if (blob.size < 400) {
+          setGenError('Recording was too short. Hold Record for a moment and describe the phase.');
+          return;
+        }
+
+        setIsTranscribingVoice(true);
+        try {
+          const audioBase64 = await blobToBase64(blob);
+          const res = await fetch('/api/plays/transcribe-voice', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64,
+              mimeType: mime,
+              phaseNumber: targetIdx + 1,
+            }),
+          });
+          const data = (await res.json()) as { transcript?: string; error?: string };
+          if (!res.ok || !data.transcript?.trim()) {
+            throw new Error(data.error || 'Could not transcribe voice recording.');
+          }
+          const spoken = data.transcript.trim();
+          const prevText = (phasesRef.current[targetIdx]?.description ?? '').trim();
+          const mergedText =
+            voiceAppendRef.current && prevText ? `${prevText} ${spoken}` : spoken;
+
+          setPhases((prev) =>
+            prev.map((ph, idx) => (idx === targetIdx ? { ...ph, description: mergedText } : ph)),
+          );
+          notify(`Phase ${targetIdx + 1} voice note transcribed`);
+
+          if (autoBuildRef.current) {
+            await handleGeneratePhase(mergedText, targetIdx);
+          }
+        } catch (err) {
+          setGenError(err instanceof Error ? err.message : 'Voice transcription failed.');
+        } finally {
+          setIsTranscribingVoice(false);
+        }
+      };
+
+      recorder.start(250);
+      setVoiceSeconds(0);
+      setIsRecordingVoice(true);
+      voiceTimerRef.current = window.setInterval(() => {
+        setVoiceSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      teardownVoiceResources();
+      setIsRecordingVoice(false);
+      setGenError(
+        'Microphone permission denied. Allow mic access in your browser settings to use Voice mode.',
+      );
+    }
+  };
+
+  const handleStopVoiceRecording = () => {
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        teardownVoiceResources();
+        setIsRecordingVoice(false);
+      }
+    } else {
+      teardownVoiceResources();
+      setIsRecordingVoice(false);
+    }
+  };
+
+  const handleCancelVoiceRecording = () => {
+    cancelTranscribeRef.current = true;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        teardownVoiceResources();
+        setIsRecordingVoice(false);
+      }
+    } else {
+      teardownVoiceResources();
+      setIsRecordingVoice(false);
+    }
+  };
+
+  const handleAddPhase = (preferredMode?: 'text' | 'voice' | 'players') => {
+    if (isRecordingVoice) handleCancelVoiceRecording();
     const nextIdx = phases.length;
-    setPhases((prev) => [...prev, createEmptyPhase(nextIdx + 1)]);
+    const newPhase = createEmptyPhase(nextIdx + 1);
+    if (preferredMode) {
+      newPhase.mode = preferredMode;
+      newPhase.autoFillUnmentioned = preferredMode !== 'players';
+    }
+    setPhases((prev) => [...prev, newPhase]);
     setActivePhaseIdx(nextIdx);
     setGenError(null);
   };
@@ -1004,9 +1285,9 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       aria-label="Play Designer"
       className="fixed inset-0 z-[70] bg-[#F8FAFC] flex flex-col text-[#0F172A] overflow-hidden"
     >
-      {/* Top Bar */}
-      <header className="flex items-center justify-between gap-3 px-3 sm:px-5 py-2.5 bg-white border-b border-[#E2E8F0] shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-2.5 shrink-0">
+      {/* Top Bar — wraps cleanly into two rows on Android/portrait phones */}
+      <header className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-5 py-2.5 bg-white border-b border-[#E2E8F0] shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0 order-1">
           <div className="w-8 h-8 rounded-lg bg-[#181818] flex items-center justify-center p-0.5 shrink-0">
             <img
               src="/assets/aistudio/coach_neps_logo_51f620c7.png"
@@ -1014,39 +1295,41 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               className="w-full h-full rounded object-contain"
             />
           </div>
-          <div className="hidden sm:block">
-            <h2 className="font-display font-bold text-sm text-[#0F172A] leading-tight">
+          <div className="min-w-0">
+            <h2 className="font-display font-bold text-sm text-[#0F172A] leading-tight truncate">
               Play Designer
             </h2>
-            <p className="text-[11px] text-[#64748B] leading-none mt-0.5">
+            <p className="hidden sm:block text-[11px] text-[#64748B] leading-none mt-0.5">
               15 attacking players · no defence
             </p>
           </div>
         </div>
 
-        {/* Center Segmented Step Switcher */}
-        <nav className="flex items-center gap-0.5 p-1 rounded-xl bg-[#F1F5F9] border border-[#E2E8F0] shrink-0">
+        {/* Center Segmented Step Switcher (dedicated full-width row on portrait phones) */}
+        <nav className="order-3 w-full sm:order-2 sm:w-auto grid grid-cols-3 sm:flex items-center gap-1 p-1 rounded-xl bg-[#F1F5F9] border border-[#E2E8F0]">
           <button
             type="button"
             onClick={() => setView('setup')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+            className={`px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all text-center leading-tight cursor-pointer ${
               view === 'setup'
                 ? 'bg-white text-[#1558B0] shadow-xs'
                 : 'text-[#475569] hover:text-[#0F172A]'
             }`}
           >
-            1. Canvas Setup
+            <span className="sm:hidden">1. Setup</span>
+            <span className="hidden sm:inline">1. Canvas Setup</span>
           </button>
           <button
             type="button"
             onClick={() => setView('design')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+            className={`px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all text-center leading-tight cursor-pointer ${
               view === 'design'
                 ? 'bg-white text-[#1558B0] shadow-xs'
                 : 'text-[#475569] hover:text-[#0F172A]'
             }`}
           >
-            2. Design Phases
+            <span className="sm:hidden">2. Phases</span>
+            <span className="hidden sm:inline">2. Design Phases</span>
           </button>
           <button
             type="button"
@@ -1054,7 +1337,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               setCustomPlays(loadLocalCustomPlays());
               setView('saved');
             }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+            className={`px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all text-center leading-tight cursor-pointer ${
               view === 'saved'
                 ? 'bg-white text-[#1558B0] shadow-xs'
                 : 'text-[#475569] hover:text-[#0F172A]'
@@ -1065,14 +1348,15 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
         </nav>
 
         {/* Right Actions */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="order-2 sm:order-3 flex flex-wrap items-center justify-end gap-1.5">
           {view === 'design' && (
             <>
               <button
                 type="button"
                 disabled={exporting}
                 onClick={handleExportVideo}
-                className="h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC] disabled:opacity-50 text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                title="Download video"
+                className="h-9 px-2.5 sm:px-3 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC] disabled:opacity-50 text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
               >
                 <Download className="w-3.5 h-3.5 text-[#475569]" />
                 <span className="hidden md:inline">
@@ -1083,7 +1367,8 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => onLoadToPitch(currentPlay, true)}
-                  className="h-9 px-3 rounded-lg bg-[#EBF4FE] border border-[#9EC8F8] hover:border-[#62A9F1] text-xs font-semibold text-[#1558B0] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                  title="Run live on pitch"
+                  className="h-9 px-2.5 sm:px-3 rounded-lg bg-[#EBF4FE] border border-[#9EC8F8] hover:border-[#62A9F1] text-xs font-semibold text-[#1558B0] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
                 >
                   <Radio className="w-3.5 h-3.5" />
                   <span className="hidden md:inline">Run Live</span>
@@ -1092,16 +1377,20 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               <button
                 type="button"
                 onClick={handleSavePlay}
-                className="h-9 px-3 rounded-lg bg-[#62A9F1] hover:bg-[#4B97E8] text-[#0D0D0D] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                className="h-9 px-2.5 sm:px-3 rounded-lg bg-[#62A9F1] hover:bg-[#4B97E8] text-[#0D0D0D] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
               >
                 <Save className="w-3.5 h-3.5" />
-                Save Play
+                <span>Save</span>
+                <span className="hidden sm:inline">Play</span>
               </button>
             </>
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              if (isRecordingVoice) handleCancelVoiceRecording();
+              onClose();
+            }}
             aria-label="Close play designer"
             className="h-9 px-2.5 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#0F172A] flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
           >
@@ -1169,7 +1458,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                     <span className="block text-[11px] font-semibold text-[#64748B] mb-1.5">
                       Restart Type
                     </span>
-                    <div className="grid grid-cols-3 gap-1.5">
+                    <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-1.5">
                       {(
                         [
                           { value: 'kickoff', label: 'Kick-off' },
@@ -1186,7 +1475,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                             if (r.value === 'dropout_22') setZone('own22');
                             if (r.value === 'dropout_goalline') setZone('own5');
                           }}
-                          className={`h-9 px-2 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          className={`min-h-9 py-1.5 px-2 rounded-lg text-[11px] font-semibold border leading-tight transition-colors cursor-pointer ${
                             restartVariant === r.value
                               ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
                               : 'bg-[#F8FAFC] text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
@@ -1337,7 +1626,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                       </button>
                     </div>
 
-                    <div className="grid grid-cols-7 gap-1.5">
+                    <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
                       {LINEOUT_POOL.map((num) => {
                         const orderIdx = lineoutOrder.indexOf(num);
                         const selected = orderIdx !== -1;
@@ -1705,7 +1994,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               })}
               <button
                 type="button"
-                onClick={handleAddPhase}
+                onClick={() => handleAddPhase()}
                 className="h-8 px-2.5 rounded-lg bg-[#EBF4FE] border border-[#9EC8F8] hover:border-[#62A9F1] text-xs font-semibold text-[#1558B0] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -1715,47 +2004,70 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
 
             {activePhase && (
               <>
-                {/* Input Mode Toggle: Describe Phase vs By Player */}
+                {/* Input Mode Toggle: Describe Phase vs Voice vs By Player */}
                 <div className="flex items-center justify-between gap-2 shrink-0">
-                  <div className="flex-1 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#F1F5F9]">
+                  <div className="flex-1 grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#F1F5F9]">
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        if (isRecordingVoice) handleCancelVoiceRecording();
                         updateActivePhase((ph) => ({
                           ...ph,
                           mode: 'text',
                           autoFillUnmentioned: true,
-                        }))
-                      }
-                      className={`h-8 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                        }));
+                      }}
+                      className={`h-8 px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                         activePhase.mode === 'text'
                           ? 'bg-white text-[#1558B0] shadow-xs'
                           : 'text-[#475569] hover:text-[#0F172A]'
                       }`}
                     >
-                      Describe Phase
+                      Type
                     </button>
                     <button
                       type="button"
                       onClick={() =>
                         updateActivePhase((ph) => ({
                           ...ph,
-                          mode: 'players',
-                          autoFillUnmentioned: false,
+                          mode: 'voice',
+                          autoFillUnmentioned: true,
                         }))
                       }
-                      className={`h-8 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                      className={`h-8 px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
+                        activePhase.mode === 'voice'
+                          ? 'bg-white text-[#1558B0] shadow-xs'
+                          : 'text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <Mic className="w-3 h-3 shrink-0" />
+                      <span>Voice</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isRecordingVoice) handleCancelVoiceRecording();
+                        updateActivePhase((ph) => ({
+                          ...ph,
+                          mode: 'players',
+                          autoFillUnmentioned: false,
+                        }));
+                      }}
+                      className={`h-8 px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
                         activePhase.mode === 'players'
                           ? 'bg-white text-[#1558B0] shadow-xs'
                           : 'text-[#475569] hover:text-[#0F172A]'
                       }`}
                     >
-                      By Player (1–15)
+                      By Player
                     </button>
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleRemovePhase(activePhaseIdx)}
+                    onClick={() => {
+                      if (isRecordingVoice) handleCancelVoiceRecording();
+                      handleRemovePhase(activePhaseIdx);
+                    }}
                     title={`Delete Phase ${activePhaseIdx + 1}`}
                     aria-label={`Delete Phase ${activePhaseIdx + 1}`}
                     className="h-9 w-9 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#FCA5A5] hover:bg-[#FEF2F2] text-[#64748B] hover:text-[#DC2626] flex items-center justify-center cursor-pointer shrink-0"
@@ -1764,7 +2076,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   </button>
                 </div>
 
-                {/* Describe Phase Mode */}
+                {/* Describe Phase Mode (Text) */}
                 {activePhase.mode === 'text' ? (
                   <div className="flex flex-col gap-2">
                     <label
@@ -1789,6 +2101,140 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                       }
                       className="w-full p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8] leading-relaxed resize-y"
                     />
+                  </div>
+                ) : activePhase.mode === 'voice' ? (
+                  /* Voice Command Mode */
+                  <div className="flex flex-col gap-2.5">
+                    <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#0F172A]">
+                          Phase {activePhaseIdx + 1} Voice Note
+                        </span>
+                        {isRecordingVoice && (
+                          <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[11px] font-bold text-[#DC2626]">
+                            <span className="w-2 h-2 rounded-full bg-[#DC2626] animate-pulse" />
+                            {`${String(Math.floor(voiceSeconds / 60)).padStart(2, '0')}:${String(
+                              voiceSeconds % 60,
+                            ).padStart(2, '0')}`}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isRecordingVoice ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleStopVoiceRecording}
+                              className="flex-1 min-h-11 px-3 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+                            >
+                              <Square className="w-3.5 h-3.5 fill-current" />
+                              <span>Stop &amp; Transcribe</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleCancelVoiceRecording}
+                              className="min-h-11 px-3 rounded-xl bg-white border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#475569] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isTranscribingVoice || generating}
+                            onClick={handleStartVoiceRecording}
+                            className="w-full min-h-11 px-3 rounded-xl bg-[#EBF4FE] hover:bg-[#DBEAFE] border border-[#62A9F1] disabled:opacity-55 text-[#0F172A] text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                          >
+                            {isTranscribingVoice ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin text-[#1A6FC4]" />
+                                <span>Transcribing voice…</span>
+                              </>
+                            ) : (
+                              <>
+                                <Mic className="w-4 h-4 text-[#1A6FC4]" />
+                                <span>
+                                  {activePhase.description.trim()
+                                    ? `Record Phase ${activePhaseIdx + 1} Again`
+                                    : `Record Phase ${activePhaseIdx + 1}`}
+                                </span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+
+                      {isRecordingVoice && (
+                        <div className="w-full h-2 rounded-full bg-[#E2E8F0] overflow-hidden">
+                          <div
+                            className="h-full bg-[#DC2626] transition-[width] duration-75 rounded-full"
+                            style={{ width: `${Math.max(8, Math.round(voiceLevel * 100))}%` }}
+                          />
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569]">
+                        <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={autoBuildAfterVoice}
+                            onChange={(e) => setAutoBuildAfterVoice(e.target.checked)}
+                            className="accent-[#1A6FC4]"
+                          />
+                          <span>Auto-build when I stop</span>
+                        </label>
+                        {activePhase.description.trim().length > 0 && (
+                          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-white border border-[#E2E8F0]">
+                            <button
+                              type="button"
+                              onClick={() => setVoiceAppendMode(false)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                                !voiceAppendMode
+                                  ? 'bg-[#EBF4FE] text-[#1558B0]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              Replace
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setVoiceAppendMode(true)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                                voiceAppendMode
+                                  ? 'bg-[#EBF4FE] text-[#1558B0]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
+                              Append
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <label
+                        htmlFor="phase-voice-transcript"
+                        className="text-[11px] font-semibold text-[#475569]"
+                      >
+                        Voice Transcript (editable)
+                      </label>
+                      <textarea
+                        id="phase-voice-transcript"
+                        rows={3}
+                        value={activePhase.description}
+                        onChange={(e) =>
+                          updateActivePhase((ph) => ({ ...ph, description: e.target.value }))
+                        }
+                        placeholder={
+                          activePhaseIdx === 0
+                            ? 'Tap Record and speak, e.g. "Phase 1: 9 gets it off the top, plays 6 in the vacuum, 7 and 12 clean outside the 15."'
+                            : 'Tap Record and speak, e.g. "Phase 2: 4, 5 and 3 come around the corner, 5 takes it off 9."'
+                        }
+                        className="w-full p-2.5 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8] leading-relaxed resize-y"
+                      />
+                    </div>
                   </div>
                 ) : (
                   /* Per-Player Boxes Mode */
@@ -1860,28 +2306,41 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 </label>
 
                 {/* Generate CTA */}
-                <button
-                  type="button"
-                  disabled={generating}
-                  onClick={handleGeneratePhase}
-                  className="w-full h-10 rounded-xl bg-[#181818] hover:bg-[#0D0D0D] disabled:opacity-60 text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
-                >
-                  {generating ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin text-[#62A9F1]" />
-                      <span>Building Phase {activePhaseIdx + 1}…</span>
-                    </>
-                  ) : (
-                    <>
-                      <Wand2 className="w-4 h-4 text-[#62A9F1]" />
-                      <span>
-                        {activePhase.steps.length > 0
-                          ? `Regenerate Phase ${activePhaseIdx + 1}`
-                          : `Generate Phase ${activePhaseIdx + 1}`}
-                      </span>
-                    </>
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    disabled={generating || isRecordingVoice || isTranscribingVoice}
+                    onClick={() => handleGeneratePhase()}
+                    className="w-full h-10 rounded-xl bg-[#181818] hover:bg-[#0D0D0D] disabled:opacity-60 text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+                  >
+                    {generating ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-[#62A9F1]" />
+                        <span>Building Phase {activePhaseIdx + 1}…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Wand2 className="w-4 h-4 text-[#62A9F1]" />
+                        <span>
+                          {activePhase.steps.length > 0
+                            ? `Regenerate Phase ${activePhaseIdx + 1}`
+                            : `Generate Phase ${activePhaseIdx + 1}`}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {activePhase.mode === 'voice' && activePhase.steps.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleAddPhase('voice')}
+                      className="w-full h-9 rounded-xl bg-[#EBF4FE] hover:bg-[#DBEAFE] border border-[#9EC8F8] text-[#1558B0] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Mic className="w-3.5 h-3.5" />
+                      <span>+ Record Phase {phases.length + 1}</span>
+                    </button>
                   )}
-                </button>
+                </div>
 
                 {genError && (
                   <p

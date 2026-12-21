@@ -153,51 +153,70 @@ export const JoinModal: React.FC<JoinModalProps> = ({
         compact ? 'p-3 gap-2.5' : 'p-5 sm:p-6 gap-4 max-w-2xl mx-auto rounded-2xl bg-white border border-[#E2E8F0] shadow-[0_8px_30px_-12px_rgba(15,23,42,0.12)]'
       }`}
     >
-      {/* Header Row with CN obsidian logo plinth */}
-      <div className="flex items-center justify-between gap-3 bg-white border border-[#E2E8F0] rounded-2xl px-3.5 py-2 shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="bg-[#181818] px-2.5 py-1 rounded-lg flex items-center shrink-0">
-            <img
-              src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
-              alt="Pitch Tactics"
-              className={compact ? 'h-5 w-auto object-contain' : 'h-7 w-auto object-contain'}
-            />
+      {/* Header Row with CN obsidian logo plinth — stacked cleanly on portrait/Android phones */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 bg-white border border-[#E2E8F0] rounded-2xl px-3.5 py-2.5 shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 w-full sm:w-auto">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="bg-[#181818] px-2.5 py-1 rounded-lg flex items-center shrink-0">
+              <img
+                src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
+                alt="Pitch Tactics"
+                className={compact ? 'h-5 w-auto object-contain' : 'h-7 w-auto object-contain'}
+              />
+            </div>
+            {roomSummary && (
+              <span className="inline-flex items-center gap-1 font-mono-tabular text-xs font-semibold text-[#0F172A]">
+                <Users className="w-3.5 h-3.5 text-[#1A6FC4]" />
+                {roomSummary.memberCount}
+              </span>
+            )}
           </div>
+          {!compact && (
+            <div className="flex flex-wrap items-center justify-end gap-1.5 sm:hidden">
+              <FullScreenButton compact showInstallOption />
+            </div>
+          )}
         </div>
-        <div className="flex items-center gap-2 shrink-0 text-xs text-[#475569]">
-          {roomSummary && (
-            <span className="inline-flex items-center gap-1 font-mono-tabular font-semibold text-[#0F172A]">
-              <Users className="w-3.5 h-3.5 text-[#1A6FC4]" />
-              {roomSummary.memberCount}
-            </span>
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:justify-end text-xs text-[#475569]">
+          {!compact && (
+            <div className="hidden sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+              <FullScreenButton compact showInstallOption />
+            </div>
           )}
-          {!compact && <FullScreenButton compact showInstallOption />}
-          {onOpenDesigner && (
-            <button
-              type="button"
-              onClick={() => {
-                unlockAudio();
-                onOpenDesigner();
-              }}
-              className="h-9 px-3 rounded-xl bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#EBF4FE] text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+          {(onOpenDesigner || onHostTv) && (
+            <div
+              className={`grid gap-2 w-full sm:w-auto sm:flex sm:flex-wrap sm:items-center ${
+                onOpenDesigner && onHostTv ? 'grid-cols-2' : 'grid-cols-1'
+              }`}
             >
-              <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4]" />
-              Play Designer
-            </button>
-          )}
-          {onHostTv && (
-            <button
-              type="button"
-              onClick={() => {
-                unlockAudio();
-                onEnterFullscreen?.();
-                onHostTv();
-              }}
-              className="h-9 px-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#EBF4FE] text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-            >
-              <Monitor className="w-3.5 h-3.5 text-[#1A6FC4]" />
-              Host TV Screen
-            </button>
+              {onOpenDesigner && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockAudio();
+                    onOpenDesigner();
+                  }}
+                  className="min-h-10 sm:h-9 px-3 py-1.5 rounded-xl bg-[#EBF4FE] border border-[#62A9F1] hover:bg-[#DBEAFE] text-xs font-bold text-[#0F172A] flex items-center justify-center gap-1.5 text-center leading-tight cursor-pointer transition-colors"
+                >
+                  <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4] shrink-0" />
+                  <span>Play Designer</span>
+                </button>
+              )}
+              {onHostTv && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockAudio();
+                    onEnterFullscreen?.();
+                    onHostTv();
+                  }}
+                  className="min-h-10 sm:h-9 px-3 py-1.5 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#EBF4FE] text-xs font-semibold text-[#0F172A] flex items-center justify-center gap-1.5 text-center leading-tight cursor-pointer transition-colors"
+                >
+                  <Monitor className="w-3.5 h-3.5 text-[#1A6FC4] shrink-0" />
+                  <span>Host TV Screen</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
       </div>
