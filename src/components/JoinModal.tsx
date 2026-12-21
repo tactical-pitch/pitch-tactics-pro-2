@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Monitor, PlusCircle, Shield, User, Users } from 'lucide-react';
+import { Monitor, PlusCircle, Shield, User, Users, Wand2 } from 'lucide-react';
 import { unlockAudio } from '../lib/audio';
 import type { TeamSide, UserRole } from '../shared/types';
 import { FullScreenButton } from './FullScreenButton';
@@ -34,6 +34,7 @@ interface JoinModalProps {
   onClearError?: () => void;
   onHostTv?: () => void;
   onEnterFullscreen?: () => void;
+  onOpenDesigner?: () => void;
 }
 
 export const JoinModal: React.FC<JoinModalProps> = ({
@@ -44,6 +45,7 @@ export const JoinModal: React.FC<JoinModalProps> = ({
   onClearError,
   onHostTv,
   onEnterFullscreen,
+  onOpenDesigner,
 }) => {
   const [pin, setPin] = useState(initialPin.toUpperCase());
   const [createNewRoom, setCreateNewRoom] = useState(false);
@@ -170,6 +172,19 @@ export const JoinModal: React.FC<JoinModalProps> = ({
             </span>
           )}
           {!compact && <FullScreenButton compact showInstallOption />}
+          {onOpenDesigner && (
+            <button
+              type="button"
+              onClick={() => {
+                unlockAudio();
+                onOpenDesigner();
+              }}
+              className="h-9 px-3 rounded-xl bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#EBF4FE] text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4]" />
+              Play Designer
+            </button>
+          )}
           {onHostTv && (
             <button
               type="button"

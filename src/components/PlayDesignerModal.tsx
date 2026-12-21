@@ -1,0 +1,2049 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpRight,
+  Check,
+  Download,
+  Hand,
+  Link2,
+  Loader2,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  RotateCcw,
+  Save,
+  Trash2,
+  Undo2,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { renderRugbyPitchFrame } from '../lib/pitchRenderer';
+import { loadLocalCustomPlays, saveLocalCustomPlays } from '../lib/playStorage';
+import { exportPlayToVideo } from '../lib/videoExporter';
+import { generateFormationPositions, LINEOUT_NUMBERS } from '../shared/formations';
+import {
+  clampPitchX,
+  clampPitchY,
+  DEFAULT_TRANSFER_PEAK_Z,
+  evaluatePlayAtTime,
+  FORMATION_LABELS,
+  getCategoryFromFormation,
+  getTotalPlayDuration,
+  TRANSFER_LABELS,
+  ZONE_LABELS,
+} from '../shared/plays';
+import type {
+  BallTransferKind,
+  DrawingColor,
+  FieldZone,
+  FormationType,
+  LineoutSize,
+  PlayStep,
+  PlayStepBall,
+  PlayStepPlayer,
+  RoomConfig,
+  TacticalPlay,
+} from '../shared/types';
+import { MiniPlayPreview } from './MiniPlayPreview';
+import { PlayConfirmDialog } from './PlayConfirmDialog';
+import { PlaySequenceModal } from './PlaySequenceModal';
+
+interface PlayDesignerModalProps {
+  initialPlay?: TacticalPlay | null;
+  onLoadToPitch?: (play: TacticalPlay, autoPlay: boolean) => void;
+  onSaved?: (play: TacticalPlay) => void;
+  onClose: () => void;
+}
+
+type DesignerView = 'setup' | 'design' | 'saved';
+type PrimaryPhase = 'scrum' | 'lineout' | 'restart' | 'open_play';
+type RestartVariant = 'kickoff' | 'dropout_22' | 'dropout_goalline';
+type FieldSide = 'left' | 'middle' | 'right';
+
+const LINEOUT_POOL = [1, 3, 4, 5, 6, 7, 8] as const;
+const LINEOUT_SIZES: LineoutSize[] = [3, 4, 5, 6, 7];
+
+const ZONES: Array<{ value: FieldZone; label: string }> = [
+  { value: 'own5', label: 'Own 5m' },
+  { value: 'own22', label: 'Own 22m' },
+  { value: 'own10', label: 'Own 10m' },
+  { value: 'halfway', label: '50m' },
+  { value: 'opp10', label: 'Opp 10m' },
+  { value: 'opp22', label: 'Opp 22m' },
+  { value: 'opp5', label: 'Opp 5m' },
+];
+
+const POSITION_NAMES: Record<number, string> = {
+  1: 'Loosehead Prop',
+  2: 'Hooker',
+  3: 'Tighthead Prop',
+  4: 'Lock',
+  5: 'Lock',
+  6: 'Blindside Flanker',
+  7: 'Openside Flanker',
+  8: 'Number 8',
+  9: 'Scrum-half',
+  10: 'Fly-half',
+  11: 'Left Wing',
+  12: 'Inside Centre',
+  13: 'Outside Centre',
+  14: 'Right Wing',
+  15: 'Fullback',
+};
+
+const TRANSFER_OPTIONS: BallTransferKind[] = ['pass', 'throw', 'kick', 'carry', 'ruck_recycle'];
+const DRAW_COLORS: DrawingColor[] = ['#FACC15', '#62A9F1', '#FFFFFF'];
+
+interface PhaseDraft {
+  id: string;
+  mode: 'text' | 'players';
+  description: string;
+  playerInstructions: Record<string, string>;
+  autoFillUnmentioned: boolean;
+  steps: PlayStep[];
+  rationale: string;
+  corrections: string[];
+}
+
+function createEmptyPhase(index: number): PhaseDraft {
+  return {
+    id: `phase-draft-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 5)}`,
+    mode: 'text',
+    description: '',
+    playerInstructions: {},
+    autoFillUnmentioned: true,
+    steps: [],
+    rationale: '',
+    corrections: [],
+  };
+}
+
+function deriveFormation(
+  phase: PrimaryPhase,
+  restartVariant: RestartVariant,
+  side: FieldSide,
+): FormationType {
+  if (phase === 'scrum') {
+    return side === 'left' ? 'scrum_left' : side === 'right' ? 'scrum_right' : 'scrum_center';
+  }
+  if (phase === 'lineout') {
+    return side === 'right' ? 'lineout_right' : 'lineout_left';
+  }
+  if (phase === 'open_play') {
+    return side === 'left'
+      ? 'open_play_left'
+      : side === 'right'
+        ? 'open_play_right'
+        : 'open_play_center';
+  }
+  return restartVariant;
+}
+
+function decomposeFormation(formation: FormationType): {
+  phase: PrimaryPhase;
+  restartVariant: RestartVariant;
+  side: FieldSide;
+} {
+  if (formation === 'scrum_left') return { phase: 'scrum', restartVariant: 'kickoff', side: 'left' };
+  if (formation === 'scrum_right') return { phase: 'scrum', restartVariant: 'kickoff', side: 'right' };
+  if (formation === 'scrum_center') return { phase: 'scrum', restartVariant: 'kickoff', side: 'middle' };
+  if (formation === 'lineout_left') return { phase: 'lineout', restartVariant: 'kickoff', side: 'left' };
+  if (formation === 'lineout_right') return { phase: 'lineout', restartVariant: 'kickoff', side: 'right' };
+  if (formation === 'open_play_left') return { phase: 'open_play', restartVariant: 'kickoff', side: 'left' };
+  if (formation === 'open_play_right') return { phase: 'open_play', restartVariant: 'kickoff', side: 'right' };
+  if (formation === 'open_play_center') return { phase: 'open_play', restartVariant: 'kickoff', side: 'middle' };
+  if (formation === 'dropout_22') return { phase: 'restart', restartVariant: 'dropout_22', side: 'middle' };
+  if (formation === 'dropout_goalline') {
+    return { phase: 'restart', restartVariant: 'dropout_goalline', side: 'middle' };
+  }
+  return { phase: 'restart', restartVariant: 'kickoff', side: 'middle' };
+}
+
+function buildStartingStep(config: RoomConfig): PlayStep {
+  const gen = generateFormationPositions({ ...config, twoTeams: false, playersPerTeam: 15 });
+  const homePlayers: PlayStepPlayer[] = gen.players
+    .filter((p) => p.team === 'home')
+    .map((p) => ({
+      id: p.id,
+      team: 'home',
+      jersey: p.jersey,
+      x: clampPitchX(p.x),
+      y: clampPitchY(p.y),
+    }));
+  const ball: PlayStepBall = {
+    x: clampPitchX(gen.ballX),
+    y: clampPitchY(gen.ballY),
+    carrierId: gen.ballCarrierId && gen.ballCarrierId.startsWith('home-') ? gen.ballCarrierId : null,
+  };
+  return {
+    id: `start-${Date.now()}`,
+    label: `${FORMATION_LABELS[config.formation]} · ${ZONE_LABELS[config.zone]}`,
+    durationSec: 1.0,
+    players: homePlayers,
+    ball,
+    ballTransfer: null,
+    drawings: [],
+  };
+}
+
+function formatPlayerTag(id: string | null): string {
+  if (!id) return 'Ruck';
+  const jersey = id.split('-')[1];
+  return `#${jersey}`;
+}
+
+export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
+  initialPlay = null,
+  onLoadToPitch,
+  onSaved,
+  onClose,
+}) => {
+  const initialSetup = initialPlay
+    ? decomposeFormation(initialPlay.anchorConfig.formation)
+    : { phase: 'lineout' as PrimaryPhase, restartVariant: 'kickoff' as RestartVariant, side: 'left' as FieldSide };
+
+  const [view, setView] = useState<DesignerView>(initialPlay ? 'design' : 'setup');
+  const [customPlays, setCustomPlays] = useState<TacticalPlay[]>(() => loadLocalCustomPlays());
+
+  // Steps 1-4 setup state
+  const [phase, setPhase] = useState<PrimaryPhase>(initialSetup.phase);
+  const [restartVariant, setRestartVariant] = useState<RestartVariant>(initialSetup.restartVariant);
+  const [fieldSide, setFieldSide] = useState<FieldSide>(initialSetup.side);
+  const [zone, setZone] = useState<FieldZone>(initialPlay?.anchorConfig.zone ?? 'opp22');
+  const [lineoutSize, setLineoutSize] = useState<LineoutSize>(
+    initialPlay?.anchorConfig.lineoutSize ?? 5,
+  );
+  const [lineoutOrder, setLineoutOrder] = useState<number[]>(() => {
+    const custom = initialPlay?.anchorConfig.customLineoutNumbers;
+    if (custom && custom.length > 0) return custom;
+    return [...LINEOUT_NUMBERS[initialPlay?.anchorConfig.lineoutSize ?? 5]];
+  });
+
+  // Designer canvas & phases state (always 15 Home attacking players, NO defence)
+  const [editingPlayId, setEditingPlayId] = useState<string | null>(initialPlay?.id ?? null);
+  const [playName, setPlayName] = useState(initialPlay?.name ?? '');
+  const [playNotes, setPlayNotes] = useState(initialPlay?.notes ?? '');
+  const [startingStep, setStartingStep] = useState<PlayStep>(() => {
+    if (initialPlay && initialPlay.steps[0]) {
+      const s0 = initialPlay.steps[0];
+      const homeOnly = s0.players.filter((p) => p.team === 'home');
+      return {
+        ...s0,
+        players: homeOnly.length === 15 ? homeOnly.map((p) => ({ ...p })) : buildStartingStep({ ...initialPlay.anchorConfig, twoTeams: false, playersPerTeam: 15 }).players,
+        ball: {
+          ...s0.ball,
+          carrierId: s0.ball.carrierId?.startsWith('home-') ? s0.ball.carrierId : null,
+        },
+        drawings: s0.drawings.map((d) =>
+          d.kind === 'stroke' ? { ...d, points: d.points.map((pt) => ({ ...pt })) } : { ...d },
+        ),
+      };
+    }
+    return buildStartingStep({
+      twoTeams: false,
+      playersPerTeam: 15,
+      formation: 'lineout_left',
+      zone: 'opp22',
+      lineoutSize: 5,
+      customLineoutNumbers: [...LINEOUT_NUMBERS[5]],
+    });
+  });
+
+  const [phases, setPhases] = useState<PhaseDraft[]>(() => {
+    if (initialPlay && initialPlay.steps.length > 1) {
+      const rest = initialPlay.steps.slice(1).map((s, idx) => {
+        const homeOnly = s.players.filter((p) => p.team === 'home');
+        return {
+          id: `loaded-phase-${idx}-${s.id}`,
+          mode: 'text' as const,
+          description: s.label,
+          playerInstructions: {},
+          autoFillUnmentioned: true,
+          steps: [
+            {
+              ...s,
+              players: homeOnly.length > 0 ? homeOnly.map((p) => ({ ...p })) : [],
+              ball: {
+                ...s.ball,
+                carrierId: s.ball.carrierId?.startsWith('home-') ? s.ball.carrierId : null,
+              },
+              ballTransfer: s.ballTransfer ? { ...s.ballTransfer } : null,
+              drawings: s.drawings.map((d) =>
+                d.kind === 'stroke'
+                  ? { ...d, points: d.points.map((pt) => ({ ...pt })) }
+                  : { ...d },
+              ),
+            },
+          ],
+          rationale: '',
+          corrections: [],
+        };
+      });
+      return rest;
+    }
+    return [createEmptyPhase(1)];
+  });
+
+  const [activePhaseIdx, setActivePhaseIdx] = useState(0);
+  const [activeFlatStepIdx, setActiveFlatStepIdx] = useState(0);
+  const [tool, setTool] = useState<'drag' | 'link' | 'arrow'>('drag');
+  const [transferKind, setTransferKind] = useState<BallTransferKind>('pass');
+  const [drawColor, setDrawColor] = useState<DrawingColor>('#FACC15');
+  const [pendingFromId, setPendingFromId] = useState<string | null>(null);
+
+  // Playback & UI feedback
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [playTime, setPlayTime] = useState(0);
+  const [generating, setGenerating] = useState(false);
+  const [genError, setGenError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportPct, setExportPct] = useState(0);
+  const [reviewModalPlay, setReviewModalPlay] = useState<TacticalPlay | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TacticalPlay | null>(null);
+
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const designCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragRef = useRef<{ kind: 'player' | 'ball'; id?: string } | null>(null);
+  const arrowDraftRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+
+  const activeFormation = useMemo(
+    () => deriveFormation(phase, restartVariant, fieldSide),
+    [phase, restartVariant, fieldSide],
+  );
+
+  const effectiveZone: FieldZone = useMemo(() => {
+    if (phase === 'restart' && restartVariant === 'dropout_22') return 'own22';
+    if (phase === 'restart' && restartVariant === 'dropout_goalline') return 'own5';
+    return zone;
+  }, [phase, restartVariant, zone]);
+
+  const effectiveConfig: RoomConfig = useMemo(
+    () => ({
+      twoTeams: false,
+      playersPerTeam: 15,
+      formation: activeFormation,
+      zone: effectiveZone,
+      lineoutSize,
+      ...(phase === 'lineout' && lineoutOrder.length > 0
+        ? { customLineoutNumbers: lineoutOrder }
+        : {}),
+    }),
+    [activeFormation, effectiveZone, lineoutSize, phase, lineoutOrder],
+  );
+
+  const setupPreviewStep = useMemo(
+    () => buildStartingStep(effectiveConfig),
+    [effectiveConfig],
+  );
+
+  // Flat timeline: [startingStep, ...phase1.steps, ...phase2.steps, ...]
+  const flatSteps = useMemo(() => {
+    const out: PlayStep[] = [startingStep];
+    for (const ph of phases) {
+      for (const st of ph.steps) {
+        out.push(st);
+      }
+    }
+    return out;
+  }, [startingStep, phases]);
+
+  const totalDuration = useMemo(() => getTotalPlayDuration(flatSteps), [flatSteps]);
+
+  const currentPlay: TacticalPlay = useMemo(() => {
+    const now = new Date().toISOString();
+    const defaultTitle = `${FORMATION_LABELS[effectiveConfig.formation]} (${ZONE_LABELS[effectiveConfig.zone]})`;
+    return {
+      id: editingPlayId ?? `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: playName.trim() || defaultTitle,
+      category: getCategoryFromFormation(effectiveConfig.formation),
+      notes: playNotes.trim(),
+      source: 'custom',
+      createdAt: now,
+      updatedAt: now,
+      anchorConfig: effectiveConfig,
+      steps: flatSteps,
+    };
+  }, [editingPlayId, playName, playNotes, effectiveConfig, flatSteps]);
+
+  const activePhase = phases[activePhaseIdx] ?? phases[0];
+
+  const notify = (text: string) => {
+    setStatusNotice(text);
+    window.setTimeout(() => {
+      setStatusNotice((curr) => (curr === text ? null : curr));
+    }, 2800);
+  };
+
+  // Escape closes cleanly when no nested dialog is open
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !reviewModalPlay && !deleteTarget) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, reviewModalPlay, deleteTarget]);
+
+  // Draw Setup Preview Canvas (15 Home/Blue attacking players only)
+  useEffect(() => {
+    if (view !== 'setup') return;
+    const canvas = previewCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    renderRugbyPitchFrame(ctx, {
+      width: targetW,
+      height: targetH,
+      players: setupPreviewStep.players,
+      ball: { ...setupPreviewStep.ball, z: 0 },
+      drawings: [],
+    });
+  }, [view, setupPreviewStep]);
+
+  // Playback loop
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    let lastMs = performance.now();
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - lastMs) / 1000);
+      lastMs = now;
+      setPlayTime((prev) => {
+        const next = prev + dt * speed;
+        if (next >= totalDuration) {
+          setIsPlaying(false);
+          return totalDuration;
+        }
+        return next;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, speed, totalDuration]);
+
+  const evaluatedFrame = useMemo(() => {
+    if (isPlaying || playTime > 0) {
+      return evaluatePlayAtTime(flatSteps, playTime);
+    }
+    const idx = Math.max(0, Math.min(flatSteps.length - 1, activeFlatStepIdx));
+    const s = flatSteps[idx];
+    return {
+      stepIndex: idx,
+      prevStepIndex: Math.max(0, idx - 1),
+      localProgress: 1,
+      players: s.players,
+      ball: { x: s.ball.x, y: s.ball.y, z: 0, carrierId: s.ball.carrierId },
+      activeTransfer: s.ballTransfer,
+      label: s.label,
+      drawings: s.drawings,
+      totalDurationSec: totalDuration,
+    };
+  }, [isPlaying, playTime, flatSteps, activeFlatStepIdx, totalDuration]);
+
+  // Draw Design Canvas
+  useEffect(() => {
+    if (view !== 'design') return;
+    const canvas = designCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let transferPreview: {
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+      kind: BallTransferKind;
+    } | null = null;
+
+    if (!isPlaying && activeFlatStepIdx > 0 && activeFlatStepIdx < flatSteps.length) {
+      const prevStep = flatSteps[activeFlatStepIdx - 1];
+      const currStep = flatSteps[activeFlatStepIdx];
+      const bt = currStep.ballTransfer;
+      if (bt && bt.kind !== 'none') {
+        const fromP = bt.fromPlayerId
+          ? prevStep.players.find((p) => p.id === bt.fromPlayerId)
+          : null;
+        const toP = bt.toPlayerId ? currStep.players.find((p) => p.id === bt.toPlayerId) : null;
+        transferPreview = {
+          fromX: fromP?.x ?? prevStep.ball.x,
+          fromY: fromP?.y ?? prevStep.ball.y,
+          toX: toP?.x ?? currStep.ball.x,
+          toY: toP?.y ?? currStep.ball.y,
+          kind: bt.kind,
+        };
+      }
+    }
+
+    renderRugbyPitchFrame(ctx, {
+      width: targetW,
+      height: targetH,
+      players: evaluatedFrame.players,
+      ball: evaluatedFrame.ball,
+      drawings: evaluatedFrame.drawings,
+      pendingLinkFromId: pendingFromId,
+      transferPreview,
+    });
+  }, [view, evaluatedFrame, isPlaying, activeFlatStepIdx, flatSteps, pendingFromId]);
+
+  const handleSelectLineoutSize = (sz: LineoutSize) => {
+    setLineoutSize(sz);
+    setLineoutOrder((prev) => {
+      if (prev.length === sz) return prev;
+      if (prev.length > sz) return prev.slice(0, sz);
+      // Keep coach's chosen sequence and top up with default forwards not yet picked
+      const next = [...prev];
+      for (const candidate of LINEOUT_NUMBERS[sz]) {
+        if (next.length >= sz) break;
+        if (!next.includes(candidate)) next.push(candidate);
+      }
+      for (const fallback of LINEOUT_POOL) {
+        if (next.length >= sz) break;
+        if (!next.includes(fallback)) next.push(fallback);
+      }
+      return next;
+    });
+  };
+
+  const toggleLineoutPlayer = (jersey: number) => {
+    setLineoutOrder((prev) => {
+      if (prev.includes(jersey)) {
+        return prev.filter((j) => j !== jersey);
+      }
+      if (prev.length >= lineoutSize) {
+        // Replace the last slot so coach can swap quickly, or ignore? Better: show toast
+        return [...prev.slice(0, lineoutSize - 1), jersey];
+      }
+      return [...prev, jersey];
+    });
+  };
+
+  const handleConfirmCanvas = () => {
+    const nextStart = buildStartingStep(effectiveConfig);
+    setStartingStep(nextStart);
+    setActiveFlatStepIdx(0);
+    setPlayTime(0);
+    setIsPlaying(false);
+    setView('design');
+    if (!playName.trim()) {
+      setPlayName(`${FORMATION_LABELS[effectiveConfig.formation]} (${ZONE_LABELS[effectiveConfig.zone]})`);
+    }
+  };
+
+  // Mutate a flat step (index 0 = startingStep, 1..N = inside phases)
+  const updateFlatStep = (flatIdx: number, updater: (step: PlayStep) => PlayStep) => {
+    if (flatIdx === 0) {
+      setStartingStep((prev) => updater(prev));
+      return;
+    }
+    let cursor = 1;
+    setPhases((prev) =>
+      prev.map((ph) => {
+        const start = cursor;
+        const end = cursor + ph.steps.length;
+        cursor = end;
+        if (flatIdx >= start && flatIdx < end) {
+          const localIdx = flatIdx - start;
+          return {
+            ...ph,
+            steps: ph.steps.map((s, i) => (i === localIdx ? updater(s) : s)),
+          };
+        }
+        return ph;
+      }),
+    );
+  };
+
+  const jumpToFlatStep = (idx: number) => {
+    setIsPlaying(false);
+    setActiveFlatStepIdx(idx);
+    setPendingFromId(null);
+    if (idx <= 0 || flatSteps.length <= 1) {
+      setPlayTime(0);
+      return;
+    }
+    let t = 0;
+    for (let i = 1; i <= idx; i++) {
+      t += Math.max(0.4, flatSteps[i].durationSec);
+    }
+    setPlayTime(t);
+  };
+
+  const getPreviousStepForPhase = (phaseIdx: number): PlayStep => {
+    let prev = startingStep;
+    for (let i = 0; i < phaseIdx; i++) {
+      const ph = phases[i];
+      if (ph.steps.length > 0) {
+        prev = ph.steps[ph.steps.length - 1];
+      }
+    }
+    return prev;
+  };
+
+  const getFlatStartIdxForPhase = (phaseIdx: number): number => {
+    let idx = 1;
+    for (let i = 0; i < phaseIdx; i++) {
+      idx += phases[i].steps.length;
+    }
+    return idx;
+  };
+
+  const updateActivePhase = (updater: (ph: PhaseDraft) => PhaseDraft) => {
+    setPhases((prev) => prev.map((ph, idx) => (idx === activePhaseIdx ? updater(ph) : ph)));
+  };
+
+  const handleGeneratePhase = async () => {
+    if (!activePhase || generating) return;
+    setGenError(null);
+
+    if (activePhase.mode === 'text' && !activePhase.description.trim()) {
+      setGenError('Describe what happens in this phase before generating.');
+      return;
+    }
+    if (
+      activePhase.mode === 'players' &&
+      !activePhase.description.trim() &&
+      !Object.values(activePhase.playerInstructions).some((v) => v.trim().length > 0)
+    ) {
+      setGenError('Enter an instruction for at least one player (or add a phase cue).');
+      return;
+    }
+
+    const prevStep = getPreviousStepForPhase(activePhaseIdx);
+    setGenerating(true);
+    setIsPlaying(false);
+    setPlayTime(0);
+
+    try {
+      const response = await fetch('/api/plays/generate-phase', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          formation: effectiveConfig.formation,
+          zone: effectiveConfig.zone,
+          lineoutOrder: phase === 'lineout' ? lineoutOrder : undefined,
+          phaseNumber: activePhaseIdx + 1,
+          mode: activePhase.mode,
+          description: activePhase.description,
+          playerInstructions: activePhase.playerInstructions,
+          autoFillUnmentioned: activePhase.autoFillUnmentioned,
+          previousStep: {
+            players: prevStep.players,
+            ball: prevStep.ball,
+            label: prevStep.label,
+            ballTransfer: prevStep.ballTransfer,
+          },
+        }),
+      });
+
+      const data = (await response.json()) as {
+        steps?: PlayStep[];
+        rationale?: string;
+        corrections?: string[];
+        error?: string;
+      };
+
+      if (!response.ok || !Array.isArray(data.steps) || data.steps.length === 0) {
+        throw new Error(data.error || 'Could not generate this phase.');
+      }
+
+      const generated = data.steps;
+      updateActivePhase((ph) => ({
+        ...ph,
+        steps: generated,
+        rationale: data.rationale ?? '',
+        corrections: Array.isArray(data.corrections) ? data.corrections : [],
+      }));
+
+      const firstBeatFlatIdx = getFlatStartIdxForPhase(activePhaseIdx);
+      setActiveFlatStepIdx(firstBeatFlatIdx + generated.length - 1);
+      notify(
+        `Phase ${activePhaseIdx + 1} generated (${generated.length} beat${
+          generated.length === 1 ? '' : 's'
+        })`,
+      );
+    } catch (err) {
+      setGenError(err instanceof Error ? err.message : 'Phase generation failed.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleAddPhase = () => {
+    const nextIdx = phases.length;
+    setPhases((prev) => [...prev, createEmptyPhase(nextIdx + 1)]);
+    setActivePhaseIdx(nextIdx);
+    setGenError(null);
+  };
+
+  const handleRemovePhase = (idx: number) => {
+    if (phases.length <= 1) {
+      setPhases([createEmptyPhase(1)]);
+      setActivePhaseIdx(0);
+      setActiveFlatStepIdx(0);
+      return;
+    }
+    setPhases((prev) => prev.filter((_, i) => i !== idx));
+    setActivePhaseIdx((prev) => Math.max(0, Math.min(prev, phases.length - 2)));
+    setActiveFlatStepIdx(0);
+    setPlayTime(0);
+  };
+
+  const handleSavePlay = () => {
+    const existing = loadLocalCustomPlays();
+    const id = editingPlayId ?? currentPlay.id;
+    const toSave: TacticalPlay = {
+      ...currentPlay,
+      id,
+      source: 'custom',
+      updatedAt: new Date().toISOString(),
+    };
+    const next = existing.some((p) => p.id === id)
+      ? existing.map((p) => (p.id === id ? toSave : p))
+      : [toSave, ...existing];
+    saveLocalCustomPlays(next);
+    setCustomPlays(next);
+    setEditingPlayId(id);
+    onSaved?.(toSave);
+    notify(`Saved "${toSave.name}" to your device`);
+  };
+
+  const handleExportVideo = async () => {
+    if (exporting) return;
+    setExporting(true);
+    setExportPct(0);
+    try {
+      const res = await exportPlayToVideo({
+        play: currentPlay,
+        speed,
+        onProgress: (pct) => setExportPct(pct),
+      });
+      notify(`Downloaded ${res.filename}`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Video export failed.');
+    } finally {
+      setExporting(false);
+      setExportPct(0);
+    }
+  };
+
+  const handleOpenSavedPlay = (play: TacticalPlay) => {
+    const d = decomposeFormation(play.anchorConfig.formation);
+    setPhase(d.phase);
+    setRestartVariant(d.restartVariant);
+    setFieldSide(d.side);
+    setZone(play.anchorConfig.zone);
+    setLineoutSize(play.anchorConfig.lineoutSize);
+    setLineoutOrder(
+      play.anchorConfig.customLineoutNumbers && play.anchorConfig.customLineoutNumbers.length > 0
+        ? play.anchorConfig.customLineoutNumbers
+        : [...LINEOUT_NUMBERS[play.anchorConfig.lineoutSize]],
+    );
+    setEditingPlayId(play.id);
+    setPlayName(play.name);
+    setPlayNotes(play.notes);
+    if (play.steps[0]) {
+      const s0 = play.steps[0];
+      const homeOnly = s0.players.filter((p) => p.team === 'home');
+      setStartingStep({
+        ...s0,
+        players:
+          homeOnly.length > 0
+            ? homeOnly.map((p) => ({ ...p }))
+            : buildStartingStep({ ...play.anchorConfig, twoTeams: false, playersPerTeam: 15 })
+                .players,
+        ball: {
+          ...s0.ball,
+          carrierId: s0.ball.carrierId?.startsWith('home-') ? s0.ball.carrierId : null,
+        },
+        drawings: s0.drawings.map((dr) =>
+          dr.kind === 'stroke'
+            ? { ...dr, points: dr.points.map((pt) => ({ ...pt })) }
+            : { ...dr },
+        ),
+      });
+    }
+    const nextPhases: PhaseDraft[] =
+      play.steps.length > 1
+        ? play.steps.slice(1).map((s, idx) => ({
+            id: `open-ph-${idx}-${Date.now()}`,
+            mode: 'text',
+            description: s.label,
+            playerInstructions: {},
+            autoFillUnmentioned: true,
+            steps: [
+              {
+                ...s,
+                players: s.players.filter((p) => p.team === 'home').map((p) => ({ ...p })),
+                ball: {
+                  ...s.ball,
+                  carrierId: s.ball.carrierId?.startsWith('home-') ? s.ball.carrierId : null,
+                },
+                ballTransfer: s.ballTransfer ? { ...s.ballTransfer } : null,
+                drawings: s.drawings.map((dr) =>
+                  dr.kind === 'stroke'
+                    ? { ...dr, points: dr.points.map((pt) => ({ ...pt })) }
+                    : { ...dr },
+                ),
+              },
+            ],
+            rationale: '',
+            corrections: [],
+          }))
+        : [createEmptyPhase(1)];
+    setPhases(nextPhases);
+    setActivePhaseIdx(0);
+    setActiveFlatStepIdx(0);
+    setPlayTime(0);
+    setIsPlaying(false);
+    setView('design');
+  };
+
+  // Pointer interactions on the Design Canvas (Drag / Ball Link / Arrow)
+  const getNormalizedCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.max(0.04, Math.min(0.96, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0.04, Math.min(0.96, (e.clientY - rect.top) / rect.height)),
+    };
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isPlaying) return;
+    if (playTime > 0) setPlayTime(0);
+    const { x, y } = getNormalizedCoords(e);
+    const curr = flatSteps[activeFlatStepIdx] ?? startingStep;
+
+    if (tool === 'arrow') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      arrowDraftRef.current = { x1: x, y1: y, x2: x, y2: y };
+      return;
+    }
+
+    let hitPlayer: PlayStepPlayer | null = null;
+    let minDist = 0.045;
+    for (const p of curr.players) {
+      const d = Math.hypot(p.x - x, p.y - y);
+      if (d < minDist) {
+        minDist = d;
+        hitPlayer = p;
+      }
+    }
+
+    if (tool === 'link') {
+      if (!hitPlayer) {
+        setPendingFromId(null);
+        return;
+      }
+      if (!pendingFromId) {
+        if (activeFlatStepIdx === 0) {
+          updateFlatStep(0, (s) => ({
+            ...s,
+            ball: {
+              x: clampPitchX(hitPlayer!.x + 0.015),
+              y: clampPitchY(hitPlayer!.y + 0.007),
+              carrierId: hitPlayer!.id,
+            },
+          }));
+        } else {
+          setPendingFromId(hitPlayer.id);
+        }
+      } else {
+        const fromId = pendingFromId;
+        const toId = hitPlayer.id;
+        const kind: BallTransferKind =
+          fromId === toId ? 'carry' : transferKind === 'carry' ? 'pass' : transferKind;
+        updateFlatStep(activeFlatStepIdx, (s) => ({
+          ...s,
+          ball: {
+            x: clampPitchX(hitPlayer!.x + 0.015),
+            y: clampPitchY(hitPlayer!.y + 0.007),
+            carrierId: toId,
+          },
+          ballTransfer: {
+            kind,
+            fromPlayerId: kind === 'ruck_recycle' ? null : fromId,
+            toPlayerId: toId,
+            peakZ: DEFAULT_TRANSFER_PEAK_Z[kind],
+          },
+        }));
+        setPendingFromId(null);
+      }
+      return;
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    if (hitPlayer) {
+      dragRef.current = { kind: 'player', id: hitPlayer.id };
+    } else if (Math.hypot(curr.ball.x - x, curr.ball.y - y) < 0.05) {
+      dragRef.current = { kind: 'ball' };
+    }
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isPlaying) return;
+    const { x, y } = getNormalizedCoords(e);
+
+    if (tool === 'arrow' && arrowDraftRef.current) {
+      arrowDraftRef.current.x2 = x;
+      arrowDraftRef.current.y2 = y;
+      const canvas = designCanvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      const curr = flatSteps[activeFlatStepIdx] ?? startingStep;
+      if (canvas && ctx) {
+        renderRugbyPitchFrame(ctx, {
+          width: canvas.width,
+          height: canvas.height,
+          players: curr.players,
+          ball: { ...curr.ball, z: 0 },
+          drawings: [
+            ...curr.drawings,
+            { id: 'draft', kind: 'arrow', ...arrowDraftRef.current, color: drawColor },
+          ],
+          pendingLinkFromId: pendingFromId,
+        });
+      }
+      return;
+    }
+
+    if (tool === 'drag' && dragRef.current) {
+      const target = dragRef.current;
+      updateFlatStep(activeFlatStepIdx, (s) => {
+        if (target.kind === 'ball') {
+          return { ...s, ball: { x, y, carrierId: null } };
+        }
+        const nextPlayers = s.players.map((p) => (p.id === target.id ? { ...p, x, y } : p));
+        const moved = nextPlayers.find((p) => p.id === target.id);
+        const nextBall =
+          s.ball.carrierId === target.id && moved
+            ? {
+                ...s.ball,
+                x: clampPitchX(moved.x + 0.015),
+                y: clampPitchY(moved.y + 0.007),
+              }
+            : s.ball;
+        return { ...s, players: nextPlayers, ball: nextBall };
+      });
+    }
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    if (tool === 'arrow' && arrowDraftRef.current) {
+      const draft = arrowDraftRef.current;
+      arrowDraftRef.current = null;
+      if (Math.hypot(draft.x2 - draft.x1, draft.y2 - draft.y1) >= 0.025) {
+        updateFlatStep(activeFlatStepIdx, (s) => ({
+          ...s,
+          drawings: [
+            ...s.drawings,
+            {
+              id: `arr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              kind: 'arrow',
+              ...draft,
+              color: drawColor,
+            },
+          ],
+        }));
+      }
+    }
+    dragRef.current = null;
+  };
+
+  const handleTogglePlay = () => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      return;
+    }
+    if (playTime >= totalDuration - 0.05) {
+      setPlayTime(0);
+    }
+    setIsPlaying(true);
+  };
+
+  const activeStepObj = flatSteps[activeFlatStepIdx] ?? startingStep;
+  const lineoutSelectedCount = lineoutOrder.length;
+  const zoneLocked = phase === 'restart' && restartVariant !== 'kickoff';
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Play Designer"
+      className="fixed inset-0 z-[70] bg-[#F8FAFC] flex flex-col text-[#0F172A] overflow-hidden"
+    >
+      {/* Top Bar */}
+      <header className="flex items-center justify-between gap-3 px-3 sm:px-5 py-2.5 bg-white border-b border-[#E2E8F0] shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="w-8 h-8 rounded-lg bg-[#181818] flex items-center justify-center p-0.5 shrink-0">
+            <img
+              src="/assets/aistudio/coach_neps_logo_51f620c7.png"
+              alt="Pitch Tactics Pro"
+              className="w-full h-full rounded object-contain"
+            />
+          </div>
+          <div className="hidden sm:block">
+            <h2 className="font-display font-bold text-sm text-[#0F172A] leading-tight">
+              Play Designer
+            </h2>
+            <p className="text-[11px] text-[#64748B] leading-none mt-0.5">
+              15 attacking players · no defence
+            </p>
+          </div>
+        </div>
+
+        {/* Center Segmented Step Switcher */}
+        <nav className="flex items-center gap-0.5 p-1 rounded-xl bg-[#F1F5F9] border border-[#E2E8F0] shrink-0">
+          <button
+            type="button"
+            onClick={() => setView('setup')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+              view === 'setup'
+                ? 'bg-white text-[#1558B0] shadow-xs'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            1. Canvas Setup
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('design')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+              view === 'design'
+                ? 'bg-white text-[#1558B0] shadow-xs'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            2. Design Phases
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCustomPlays(loadLocalCustomPlays());
+              setView('saved');
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+              view === 'saved'
+                ? 'bg-white text-[#1558B0] shadow-xs'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            Saved ({customPlays.length})
+          </button>
+        </nav>
+
+        {/* Right Actions */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {view === 'design' && (
+            <>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={handleExportVideo}
+                className="h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC] disabled:opacity-50 text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              >
+                <Download className="w-3.5 h-3.5 text-[#475569]" />
+                <span className="hidden md:inline">
+                  {exporting ? `${exportPct}%` : 'Video'}
+                </span>
+              </button>
+              {onLoadToPitch && (
+                <button
+                  type="button"
+                  onClick={() => onLoadToPitch(currentPlay, true)}
+                  className="h-9 px-3 rounded-lg bg-[#EBF4FE] border border-[#9EC8F8] hover:border-[#62A9F1] text-xs font-semibold text-[#1558B0] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Run Live</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSavePlay}
+                className="h-9 px-3 rounded-lg bg-[#62A9F1] hover:bg-[#4B97E8] text-[#0D0D0D] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+              >
+                <Save className="w-3.5 h-3.5" />
+                Save Play
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close play designer"
+            className="h-9 px-2.5 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#0F172A] flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+          >
+            <X className="w-4 h-4 text-[#475569]" />
+            <span className="hidden sm:inline">Close</span>
+          </button>
+        </div>
+      </header>
+
+      {statusNotice && (
+        <div className="px-4 py-1.5 bg-[#EBF4FE] border-b border-[#BFDBFE] text-xs font-semibold text-[#1558B0] shrink-0 text-center">
+          {statusNotice}
+        </div>
+      )}
+
+      {/* VIEW 1: 4-Step Canvas Setup Wizard */}
+      {view === 'setup' && (
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-6">
+          <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Left: Steps 1 -> 4 */}
+            <div className="lg:col-span-6 flex flex-col gap-3.5">
+              {/* Step 1: Choose Phase */}
+              <section className="bg-white border border-[#E2E8F0] rounded-2xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                <div className="flex items-center gap-2 mb-3">
+                  <span className="w-6 h-6 rounded-full bg-[#181818] text-white font-mono-tabular text-xs font-bold flex items-center justify-center shrink-0">
+                    1
+                  </span>
+                  <h3 className="font-display font-bold text-sm text-[#0F172A]">Choose Phase</h3>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(
+                    [
+                      { value: 'scrum', label: 'Scrum' },
+                      { value: 'lineout', label: 'Lineout' },
+                      { value: 'restart', label: 'Kick-off / Restart' },
+                      { value: 'open_play', label: 'Open Play' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        setPhase(opt.value);
+                        if (opt.value === 'lineout' && fieldSide === 'middle') {
+                          setFieldSide('left');
+                        }
+                        if (opt.value === 'restart' && restartVariant === 'kickoff') {
+                          setZone('halfway');
+                        }
+                      }}
+                      className={`h-11 px-2.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                        phase === opt.value
+                          ? 'bg-[#62A9F1] text-[#0D0D0D] border-[#62A9F1] font-bold shadow-xs'
+                          : 'bg-white text-[#0F172A] border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Dropouts tucked cleanly under Kick-off / Restart */}
+                {phase === 'restart' && (
+                  <div className="mt-3 pt-3 border-t border-[#E2E8F0]">
+                    <span className="block text-[11px] font-semibold text-[#64748B] mb-1.5">
+                      Restart Type
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { value: 'kickoff', label: 'Kick-off' },
+                          { value: 'dropout_22', label: '22m Dropout' },
+                          { value: 'dropout_goalline', label: 'Goal Line Dropout' },
+                        ] as const
+                      ).map((r) => (
+                        <button
+                          key={r.value}
+                          type="button"
+                          onClick={() => {
+                            setRestartVariant(r.value);
+                            if (r.value === 'kickoff') setZone('halfway');
+                            if (r.value === 'dropout_22') setZone('own22');
+                            if (r.value === 'dropout_goalline') setZone('own5');
+                          }}
+                          className={`h-9 px-2 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                            restartVariant === r.value
+                              ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
+                              : 'bg-[#F8FAFC] text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
+                          }`}
+                        >
+                          {r.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* Step 2: Field Position */}
+              <section className="bg-white border border-[#E2E8F0] rounded-2xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                <div className="flex items-center gap-2 mb-3">
+                  <span className="w-6 h-6 rounded-full bg-[#181818] text-white font-mono-tabular text-xs font-bold flex items-center justify-center shrink-0">
+                    2
+                  </span>
+                  <h3 className="font-display font-bold text-sm text-[#0F172A]">
+                    Where on the Field
+                  </h3>
+                </div>
+
+                {(phase === 'scrum' || phase === 'lineout' || phase === 'open_play') && (
+                  <div className="mb-3">
+                    <span className="block text-[11px] font-semibold text-[#64748B] mb-1.5">
+                      {phase === 'lineout' ? 'Touchline Side' : 'Channel'}
+                    </span>
+                    <div
+                      className={`grid gap-2 ${
+                        phase === 'lineout' ? 'grid-cols-2' : 'grid-cols-3'
+                      }`}
+                    >
+                      {(phase === 'lineout'
+                        ? ([
+                            { value: 'left', label: 'Left Touchline' },
+                            { value: 'right', label: 'Right Touchline' },
+                          ] as const)
+                        : ([
+                            { value: 'left', label: 'Left' },
+                            { value: 'middle', label: 'Middle' },
+                            { value: 'right', label: 'Right' },
+                          ] as const)
+                      ).map((s) => (
+                        <button
+                          key={s.value}
+                          type="button"
+                          onClick={() => setFieldSide(s.value)}
+                          className={`h-10 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                            fieldSide === s.value
+                              ? 'bg-[#62A9F1] text-[#0D0D0D] border-[#62A9F1] font-bold'
+                              : 'bg-white text-[#0F172A] border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC]'
+                          }`}
+                        >
+                          {s.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <span className="block text-[11px] font-semibold text-[#64748B] mb-1.5">
+                    Field Line
+                  </span>
+                  <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                    {ZONES.map((z) => {
+                      const active = effectiveZone === z.value;
+                      return (
+                        <button
+                          key={z.value}
+                          type="button"
+                          disabled={zoneLocked}
+                          onClick={() => setZone(z.value)}
+                          className={`h-9 px-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                            active
+                              ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1] font-bold'
+                              : 'bg-white text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
+                          }`}
+                        >
+                          {z.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {zoneLocked && (
+                    <p className="mt-1.5 text-[11px] text-[#64748B]">
+                      Line locked to {ZONE_LABELS[effectiveZone]} for{' '}
+                      {FORMATION_LABELS[activeFormation]}.
+                    </p>
+                  )}
+                </div>
+              </section>
+
+              {/* Step 3 & Step 4 (Lineout only) */}
+              {phase === 'lineout' && (
+                <>
+                  <section className="bg-white border border-[#E2E8F0] rounded-2xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                    <div className="flex items-center gap-2 mb-3">
+                      <span className="w-6 h-6 rounded-full bg-[#181818] text-white font-mono-tabular text-xs font-bold flex items-center justify-center shrink-0">
+                        3
+                      </span>
+                      <h3 className="font-display font-bold text-sm text-[#0F172A]">
+                        Lineout Size
+                      </h3>
+                    </div>
+                    <div className="grid grid-cols-5 gap-2">
+                      {LINEOUT_SIZES.map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => handleSelectLineoutSize(sz)}
+                          className={`h-10 rounded-xl font-mono-tabular text-xs font-bold border transition-colors cursor-pointer ${
+                            lineoutSize === sz
+                              ? 'bg-[#62A9F1] text-[#0D0D0D] border-[#62A9F1]'
+                              : 'bg-white text-[#0F172A] border-[#CBD5E1] hover:border-[#62A9F1]'
+                          }`}
+                        >
+                          {sz}-man
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+
+                  <section className="bg-white border border-[#E2E8F0] rounded-2xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                    <div className="flex items-center justify-between gap-2 mb-2.5">
+                      <div className="flex items-center gap-2">
+                        <span className="w-6 h-6 rounded-full bg-[#181818] text-white font-mono-tabular text-xs font-bold flex items-center justify-center shrink-0">
+                          4
+                        </span>
+                        <div>
+                          <h3 className="font-display font-bold text-sm text-[#0F172A] leading-tight">
+                            Lineout Setup (Front → Back)
+                          </h3>
+                          <p className="text-[11px] text-[#64748B]">
+                            Tap {lineoutSize} forwards in sequence · #2 throws · #9 receives
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setLineoutOrder([...LINEOUT_NUMBERS[lineoutSize]])}
+                        className="h-8 px-2.5 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] hover:border-[#62A9F1] text-[11px] font-semibold text-[#475569] flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Default
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {LINEOUT_POOL.map((num) => {
+                        const orderIdx = lineoutOrder.indexOf(num);
+                        const selected = orderIdx !== -1;
+                        return (
+                          <button
+                            key={num}
+                            type="button"
+                            onClick={() => toggleLineoutPlayer(num)}
+                            className={`relative h-12 rounded-xl border flex flex-col items-center justify-center transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[#62A9F1] text-[#0D0D0D] border-[#3D8CE0] font-bold shadow-xs'
+                                : 'bg-white text-[#0F172A] border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC]'
+                            }`}
+                          >
+                            <span className="font-mono-tabular text-sm font-bold">#{num}</span>
+                            {selected && (
+                              <span className="font-mono-tabular text-[10px] font-bold leading-none">
+                                {orderIdx === 0
+                                  ? 'Front'
+                                  : orderIdx === lineoutSize - 1
+                                    ? 'Back'
+                                    : `#${orderIdx + 1}`}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="mt-3 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] flex items-center justify-between gap-2 text-xs">
+                      <span className="text-[#475569] font-medium">
+                        Front → Back:{' '}
+                        <span className="font-mono-tabular font-bold text-[#0F172A]">
+                          {lineoutOrder.length > 0
+                            ? lineoutOrder.map((n) => `#${n}`).join(' → ')
+                            : 'Select players'}
+                        </span>
+                      </span>
+                      <span className="font-mono-tabular text-[11px] font-semibold text-[#1A6FC4]">
+                        {lineoutSelectedCount}/{lineoutSize}
+                      </span>
+                    </div>
+                  </section>
+                </>
+              )}
+            </div>
+
+            {/* Right: Live 15-Player Attack Canvas Preview */}
+            <div className="lg:col-span-6 lg:sticky lg:top-6 flex flex-col gap-3.5">
+              <div className="bg-white border border-[#E2E8F0] rounded-2xl p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-display font-bold text-sm text-[#0F172A]">
+                      {FORMATION_LABELS[activeFormation]} · {ZONE_LABELS[effectiveZone]}
+                    </div>
+                    <div className="text-[11px] text-[#64748B]">
+                      Attacking Left → Right · 15 Blue players only (no defence)
+                    </div>
+                  </div>
+                  {phase === 'lineout' && (
+                    <span className="px-2.5 py-1 rounded-lg bg-[#EBF4FE] border border-[#BFDBFE] font-mono-tabular text-[11px] font-bold text-[#1558B0]">
+                      {lineoutSize}-man
+                    </span>
+                  )}
+                </div>
+
+                <div className="w-full aspect-video rounded-xl overflow-hidden border border-[#CBD5E1] bg-[#0B3D20]">
+                  <canvas ref={previewCanvasRef} className="block w-full h-full" />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleConfirmCanvas}
+                  className="w-full h-11 rounded-xl bg-[#62A9F1] hover:bg-[#4B97E8] text-[#0D0D0D] font-display font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+                >
+                  <span>Build Canvas & Design Phases</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* VIEW 2: Phase Description & Interactive Play Canvas Studio */}
+      {view === 'design' && (
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 p-3 sm:p-4 overflow-y-auto lg:overflow-hidden">
+          {/* Left: Pitch Stage + Timeline + Controls */}
+          <div className="flex-1 min-w-0 min-h-[260px] flex flex-col gap-2.5">
+            {/* Play Name & Canvas Quick Info */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setView('setup')}
+                className="h-9 px-2.5 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#475569] flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Setup
+              </button>
+              <input
+                type="text"
+                aria-label="Play name"
+                value={playName}
+                onChange={(e) => setPlayName(e.target.value.slice(0, 48))}
+                placeholder="Name your play (e.g. Lineout Vacuum Blind Sweep)"
+                className="flex-1 min-w-[160px] h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs font-display font-bold text-[#0F172A] placeholder:text-[#94A3B8] placeholder:font-sans placeholder:font-normal"
+              />
+              <span className="hidden sm:inline text-[11px] font-medium text-[#64748B] whitespace-nowrap">
+                {FORMATION_LABELS[effectiveConfig.formation]} · {ZONE_LABELS[effectiveConfig.zone]}
+              </span>
+            </div>
+
+            {/* Pitch Canvas */}
+            <div className="flex-1 min-h-[200px] flex items-center justify-center">
+              <div className="w-full max-w-5xl aspect-video rounded-2xl overflow-hidden border border-[#CBD5E1] bg-[#0B3D20] shadow-lg relative">
+                <canvas
+                  ref={designCanvasRef}
+                  data-testid="designer-canvas"
+                  onPointerDown={handleCanvasPointerDown}
+                  onPointerMove={handleCanvasPointerMove}
+                  onPointerUp={handleCanvasPointerUp}
+                  onPointerCancel={handleCanvasPointerUp}
+                  className={`block w-full h-full touch-gamepad ${
+                    !isPlaying
+                      ? tool === 'drag'
+                        ? 'cursor-grab active:cursor-grabbing'
+                        : 'cursor-crosshair'
+                      : 'cursor-default'
+                  }`}
+                />
+                <div className="pointer-events-none absolute bottom-2.5 left-1/2 -translate-x-1/2 px-3.5 py-1 rounded-xl bg-white/95 border border-white/80 text-xs font-semibold text-[#0F172A] shadow-md max-w-[92%] truncate">
+                  <span className="font-mono-tabular font-bold text-[#1A6FC4] mr-2">
+                    {evaluatedFrame.stepIndex + 1}/{flatSteps.length}
+                  </span>
+                  {evaluatedFrame.label}
+                </div>
+              </div>
+            </div>
+
+            {/* Playback & Fine-tune Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-[#E2E8F0] rounded-xl px-3 py-2 shrink-0">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={flatSteps.length <= 1}
+                  onClick={handleTogglePlay}
+                  className="h-9 px-3.5 rounded-lg bg-[#62A9F1] hover:bg-[#4B97E8] disabled:opacity-45 text-[#0D0D0D] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  {isPlaying ? (
+                    <>
+                      <Pause className="w-3.5 h-3.5" />
+                      Pause
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      {playTime >= totalDuration - 0.05 && flatSteps.length > 1 ? 'Replay' : 'Play'}
+                    </>
+                  )}
+                </button>
+                <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#F1F5F9] border border-[#E2E8F0]">
+                  {[0.5, 1].map((spd) => (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={() => setSpeed(spd)}
+                      className={`h-7 px-2 rounded-md font-mono-tabular text-[11px] font-semibold cursor-pointer ${
+                        speed === spd
+                          ? 'bg-white text-[#1558B0] shadow-xs'
+                          : 'text-[#64748B] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      {spd}x
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <input
+                type="range"
+                aria-label="Play timeline scrubber"
+                min={0}
+                max={Math.max(0.1, totalDuration)}
+                step={0.05}
+                value={Math.min(totalDuration, playTime)}
+                disabled={flatSteps.length <= 1}
+                onChange={(e) => {
+                  setIsPlaying(false);
+                  const t = Number(e.target.value);
+                  setPlayTime(t);
+                  const ev = evaluatePlayAtTime(flatSteps, t);
+                  setActiveFlatStepIdx(ev.stepIndex);
+                }}
+                className="flex-1 min-w-[100px] accent-[#1A6FC4]"
+              />
+
+              {/* Fine-tune tools */}
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool('drag');
+                    setPendingFromId(null);
+                  }}
+                  title="Drag any player or ball"
+                  className={`h-8 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
+                    tool === 'drag'
+                      ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
+                      : 'bg-white text-[#475569] border-[#CBD5E1]'
+                  }`}
+                >
+                  <Hand className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Drag</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool('link');
+                    setPendingFromId(null);
+                  }}
+                  title="Link ball transfer between jerseys"
+                  className={`h-8 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
+                    tool === 'link'
+                      ? 'bg-[#FEFCE8] text-[#854D0E] border-[#EAB308]'
+                      : 'bg-white text-[#475569] border-[#CBD5E1]'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Link</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool('arrow');
+                    setPendingFromId(null);
+                  }}
+                  title="Draw arrow"
+                  className={`h-8 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
+                    tool === 'arrow'
+                      ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
+                      : 'bg-white text-[#475569] border-[#CBD5E1]'
+                  }`}
+                >
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+                {tool === 'arrow' && (
+                  <>
+                    {DRAW_COLORS.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setDrawColor(c)}
+                        className={`w-5 h-5 rounded-full border cursor-pointer ${
+                          drawColor === c ? 'border-[#0F172A] ring-2 ring-[#62A9F1]' : 'border-[#CBD5E1]'
+                        }`}
+                        style={{ backgroundColor: c }}
+                        aria-label={`Color ${c}`}
+                      />
+                    ))}
+                    <button
+                      type="button"
+                      disabled={activeStepObj.drawings.length === 0}
+                      onClick={() =>
+                        updateFlatStep(activeFlatStepIdx, (s) => ({
+                          ...s,
+                          drawings: s.drawings.slice(0, -1),
+                        }))
+                      }
+                      aria-label="Undo arrow"
+                      className="h-8 w-8 rounded-lg bg-white border border-[#CBD5E1] disabled:opacity-40 flex items-center justify-center cursor-pointer"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {tool === 'link' && (
+              <div className="px-3 py-1.5 rounded-lg bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <span>
+                  {activeFlatStepIdx === 0
+                    ? 'Tap the jersey holding the ball to start.'
+                    : pendingFromId
+                      ? `From ${formatPlayerTag(pendingFromId)} — tap receiver jersey.`
+                      : 'Tap passer, then receiver to update ball transfer.'}
+                </span>
+                {activeFlatStepIdx > 0 && (
+                  <div className="flex items-center gap-1">
+                    {TRANSFER_OPTIONS.map((tk) => (
+                      <button
+                        key={tk}
+                        type="button"
+                        onClick={() => setTransferKind(tk)}
+                        className={`px-2 py-0.5 rounded font-semibold border cursor-pointer ${
+                          transferKind === tk
+                            ? 'bg-white border-[#EAB308] text-[#0D0D0D]'
+                            : 'border-transparent text-[#854D0E] hover:bg-white/60'
+                        }`}
+                      >
+                        {TRANSFER_LABELS[tk]}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Beat Strip */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 shrink-0">
+              {flatSteps.map((s, idx) => {
+                const isCurrent = isPlaying
+                  ? evaluatedFrame.stepIndex === idx
+                  : activeFlatStepIdx === idx;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => jumpToFlatStep(idx)}
+                    className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      isCurrent
+                        ? 'bg-[#62A9F1] text-[#0D0D0D] border-[#62A9F1] font-bold'
+                        : 'bg-white text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
+                    }`}
+                  >
+                    <span className="font-mono-tabular font-bold">{idx === 0 ? 'S' : idx}</span>
+                    <span className="max-w-[130px] truncate">{s.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Right: Phase Script & Per-Player Action Builder */}
+          <aside className="w-full lg:w-[370px] shrink-0 bg-white border border-[#E2E8F0] rounded-2xl p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex flex-col gap-3 overflow-y-auto max-h-[55vh] lg:max-h-full">
+            {/* Phase Selector Tabs */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-[#E2E8F0] shrink-0">
+              {phases.map((ph, idx) => {
+                const hasGenerated = ph.steps.length > 0;
+                const active = idx === activePhaseIdx;
+                return (
+                  <button
+                    key={ph.id}
+                    type="button"
+                    onClick={() => {
+                      setActivePhaseIdx(idx);
+                      setGenError(null);
+                      if (ph.steps.length > 0) {
+                        const startIdx = getFlatStartIdxForPhase(idx);
+                        jumpToFlatStep(startIdx + ph.steps.length - 1);
+                      }
+                    }}
+                    className={`h-8 px-2.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#181818] text-white border-[#181818]'
+                        : hasGenerated
+                          ? 'bg-[#EBF4FE] text-[#1558B0] border-[#9EC8F8]'
+                          : 'bg-white text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
+                    }`}
+                  >
+                    <span>Phase {idx + 1}</span>
+                    {hasGenerated && <Check className="w-3 h-3" />}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={handleAddPhase}
+                className="h-8 px-2.5 rounded-lg bg-[#EBF4FE] border border-[#9EC8F8] hover:border-[#62A9F1] text-xs font-semibold text-[#1558B0] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add
+              </button>
+            </div>
+
+            {activePhase && (
+              <>
+                {/* Input Mode Toggle: Describe Phase vs By Player */}
+                <div className="flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex-1 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#F1F5F9]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateActivePhase((ph) => ({
+                          ...ph,
+                          mode: 'text',
+                          autoFillUnmentioned: true,
+                        }))
+                      }
+                      className={`h-8 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                        activePhase.mode === 'text'
+                          ? 'bg-white text-[#1558B0] shadow-xs'
+                          : 'text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      Describe Phase
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateActivePhase((ph) => ({
+                          ...ph,
+                          mode: 'players',
+                          autoFillUnmentioned: false,
+                        }))
+                      }
+                      className={`h-8 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                        activePhase.mode === 'players'
+                          ? 'bg-white text-[#1558B0] shadow-xs'
+                          : 'text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      By Player (1–15)
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRemovePhase(activePhaseIdx)}
+                    title={`Delete Phase ${activePhaseIdx + 1}`}
+                    aria-label={`Delete Phase ${activePhaseIdx + 1}`}
+                    className="h-9 w-9 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#FCA5A5] hover:bg-[#FEF2F2] text-[#64748B] hover:text-[#DC2626] flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Describe Phase Mode */}
+                {activePhase.mode === 'text' ? (
+                  <div className="flex flex-col gap-2">
+                    <label
+                      htmlFor="phase-desc-textarea"
+                      className="text-xs font-semibold text-[#475569]"
+                    >
+                      Phase {activePhaseIdx + 1} Instructions
+                    </label>
+                    <textarea
+                      id="phase-desc-textarea"
+                      rows={4}
+                      value={activePhase.description}
+                      onChange={(e) =>
+                        updateActivePhase((ph) => ({ ...ph, description: e.target.value }))
+                      }
+                      placeholder={
+                        activePhaseIdx === 0
+                          ? 'e.g. From the lineout, 9 receives off the top from the jumper, 9 plays 6 in the vacuum, 7 and 12 clean to create a ruck just outside the 15m.'
+                          : activePhaseIdx === 1
+                            ? 'e.g. 4, 5, 3 come around the corner, 5 gets the ball off 9 to set up the 2nd ruck.'
+                            : 'e.g. 10, 13 and 15 sweep blind, 2 runs short off 9, 9 passes behind his back to 10, 13 runs short off 10, 10 plays 15 behind 13.'
+                      }
+                      className="w-full p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8] leading-relaxed resize-y"
+                    />
+                  </div>
+                ) : (
+                  /* Per-Player Boxes Mode */
+                  <div className="flex flex-col gap-2">
+                    <input
+                      type="text"
+                      value={activePhase.description}
+                      onChange={(e) =>
+                        updateActivePhase((ph) => ({ ...ph, description: e.target.value }))
+                      }
+                      placeholder="Optional overall phase cue (e.g. Quick ruck ball blind)"
+                      aria-label="Optional overall phase cue"
+                      className="h-9 px-2.5 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8]"
+                    />
+                    <p className="text-[11px] text-[#64748B]">
+                      Leave any jersey blank to keep that player{' '}
+                      <strong>{activePhase.autoFillUnmentioned ? 'in auto support' : 'static'}</strong>.
+                    </p>
+                    <div className="flex flex-col gap-1.5 max-h-[260px] overflow-y-auto pr-1">
+                      {Array.from({ length: 15 }, (_, idx) => idx + 1).map((jersey) => (
+                        <div key={jersey} className="flex items-center gap-2">
+                          <span
+                            title={POSITION_NAMES[jersey]}
+                            className="w-8 h-8 rounded-lg bg-[#62A9F1]/20 border border-[#62A9F1]/50 font-mono-tabular text-xs font-bold text-[#0F172A] flex items-center justify-center shrink-0"
+                          >
+                            #{jersey}
+                          </span>
+                          <input
+                            type="text"
+                            value={activePhase.playerInstructions[String(jersey)] ?? ''}
+                            onChange={(e) =>
+                              updateActivePhase((ph) => ({
+                                ...ph,
+                                playerInstructions: {
+                                  ...ph.playerInstructions,
+                                  [String(jersey)]: e.target.value,
+                                },
+                              }))
+                            }
+                            placeholder={`${POSITION_NAMES[jersey]} — leave blank for ${
+                              activePhase.autoFillUnmentioned ? 'support' : 'static'
+                            }`}
+                            aria-label={`Player ${jersey} instruction`}
+                            className="flex-1 h-8 px-2.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] focus:bg-white focus:border-[#1A6FC4] focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8]"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Auto-fill Toggle */}
+                <label className="flex items-start gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={activePhase.autoFillUnmentioned}
+                    onChange={(e) =>
+                      updateActivePhase((ph) => ({
+                        ...ph,
+                        autoFillUnmentioned: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 accent-[#1A6FC4]"
+                  />
+                  <span className="text-[11px] text-[#475569] leading-snug">
+                    <strong className="text-[#0F172A]">Auto-position unmentioned players</strong>{' '}
+                    into rugby-logical support. Turn off to keep blank/unmentioned players static.
+                  </span>
+                </label>
+
+                {/* Generate CTA */}
+                <button
+                  type="button"
+                  disabled={generating}
+                  onClick={handleGeneratePhase}
+                  className="w-full h-10 rounded-xl bg-[#181818] hover:bg-[#0D0D0D] disabled:opacity-60 text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+                >
+                  {generating ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin text-[#62A9F1]" />
+                      <span>Building Phase {activePhaseIdx + 1}…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Wand2 className="w-4 h-4 text-[#62A9F1]" />
+                      <span>
+                        {activePhase.steps.length > 0
+                          ? `Regenerate Phase ${activePhaseIdx + 1}`
+                          : `Generate Phase ${activePhaseIdx + 1}`}
+                      </span>
+                    </>
+                  )}
+                </button>
+
+                {genError && (
+                  <p
+                    role="alert"
+                    className="px-3 py-2 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs font-medium text-[#DC2626]"
+                  >
+                    {genError}
+                  </p>
+                )}
+
+                {activePhase.rationale && (
+                  <div className="px-3 py-2 rounded-xl bg-[#EBF4FE] border border-[#BFDBFE] text-[11px] text-[#1E3A5F] leading-relaxed">
+                    <strong className="text-[#1558B0]">Rugby Logic: </strong>
+                    {activePhase.rationale}
+                  </div>
+                )}
+
+                {activePhase.corrections.length > 0 && (
+                  <div className="px-3 py-2 rounded-xl bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] flex flex-col gap-1">
+                    {activePhase.corrections.map((c, i) => (
+                      <span key={i}>{c}</span>
+                    ))}
+                  </div>
+                )}
+
+                {/* Overall Coaching Notes */}
+                <div className="mt-auto pt-2 border-t border-[#E2E8F0]">
+                  <label
+                    htmlFor="designer-notes"
+                    className="block text-[11px] font-semibold text-[#64748B] mb-1"
+                  >
+                    Play Summary Notes
+                  </label>
+                  <textarea
+                    id="designer-notes"
+                    rows={2}
+                    value={playNotes}
+                    onChange={(e) => setPlayNotes(e.target.value.slice(0, 180))}
+                    placeholder="Key timing cues or reminders for players..."
+                    className="w-full p-2 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8] resize-none"
+                  />
+                </div>
+              </>
+            )}
+          </aside>
+        </div>
+      )}
+
+      {/* VIEW 3: Saved Custom Plays Library */}
+      {view === 'saved' && (
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
+          <div className="max-w-5xl mx-auto">
+            {customPlays.length === 0 ? (
+              <div className="py-16 px-4 text-center bg-white border border-[#E2E8F0] rounded-2xl flex flex-col items-center gap-3">
+                <p className="font-display font-bold text-base text-[#0F172A]">
+                  No designed plays saved yet
+                </p>
+                <p className="text-xs text-[#64748B] max-w-sm">
+                  Set up your canvas in Step 1, describe each phase in plain rugby language, and save
+                  it here to load onto the live board anytime.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setView('setup')}
+                  className="h-10 px-4 rounded-xl bg-[#62A9F1] hover:bg-[#4B97E8] text-[#0D0D0D] text-xs font-bold cursor-pointer"
+                >
+                  Create Your First Play
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                {customPlays.map((p) => (
+                  <div
+                    key={p.id}
+                    className="rounded-2xl bg-white border border-[#E2E8F0] p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex flex-col gap-3"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="w-32 shrink-0">
+                        <MiniPlayPreview play={p} />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <h3 className="font-display font-bold text-sm text-[#0F172A] truncate">
+                          {p.name}
+                        </h3>
+                        <p className="text-[11px] text-[#64748B] mt-0.5">
+                          {FORMATION_LABELS[p.anchorConfig.formation]} ·{' '}
+                          {ZONE_LABELS[p.anchorConfig.zone]} ·{' '}
+                          <span className="font-mono-tabular">{p.steps.length} steps</span>
+                        </p>
+                        {p.notes && (
+                          <p className="text-[11px] text-[#475569] mt-1 line-clamp-2">{p.notes}</p>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenSavedPlay(p)}
+                        className="h-9 px-3 rounded-lg bg-[#62A9F1] hover:bg-[#4B97E8] text-[#0D0D0D] text-xs font-bold cursor-pointer"
+                      >
+                        Edit in Designer
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReviewModalPlay(p)}
+                        className="h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#0F172A] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 text-[#1A6FC4]" />
+                        Watch
+                      </button>
+                      {onLoadToPitch && (
+                        <button
+                          type="button"
+                          onClick={() => onLoadToPitch(p, true)}
+                          className="h-9 px-3 rounded-lg bg-[#EBF4FE] border border-[#9EC8F8] text-xs font-semibold text-[#1558B0] flex items-center gap-1 cursor-pointer"
+                        >
+                          <Radio className="w-3.5 h-3.5" />
+                          Run Live
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(p)}
+                        aria-label={`Delete ${p.name}`}
+                        className="ml-auto h-9 w-9 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#FCA5A5] hover:bg-[#FEF2F2] text-[#64748B] hover:text-[#DC2626] flex items-center justify-center cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {reviewModalPlay && (
+        <PlaySequenceModal
+          play={reviewModalPlay}
+          mode="review"
+          onClose={() => setReviewModalPlay(null)}
+        />
+      )}
+
+      {deleteTarget && (
+        <PlayConfirmDialog
+          title={`Delete "${deleteTarget.name}"?`}
+          description="This permanently removes this play from your device."
+          confirmLabel="Delete Play"
+          destructive
+          onConfirm={() => {
+            const next = customPlays.filter((p) => p.id !== deleteTarget.id);
+            saveLocalCustomPlays(next);
+            setCustomPlays(next);
+            if (editingPlayId === deleteTarget.id) setEditingPlayId(null);
+            setDeleteTarget(null);
+            notify(`Deleted "${deleteTarget.name}"`);
+          }}
+          onCancel={() => setDeleteTarget(null)}
+        />
+      )}
+    </div>
+  );
+};

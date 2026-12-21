@@ -40,6 +40,7 @@ function buildTeamFormation(
   formation: FormationType,
   lineoutSize: LineoutSize,
   playersPerTeam: number,
+  customLineoutNumbers?: number[],
 ): Map<number, { x: number; y: number }> {
   // Dir = +1 for Home (attacking Left -> Right), -1 for Away (attacking Right -> Left)
   const dir = team === 'home' ? 1 : -1;
@@ -139,13 +140,58 @@ function buildTeamFormation(
     coords.set(11, { x: px(0.13), y: blindWingY });
     coords.set(14, { x: px(0.16), y: openWingY });
     coords.set(15, { x: px(0.21), y: 0.50 });
+  } else if (
+    formation === 'open_play_left' ||
+    formation === 'open_play_center' ||
+    formation === 'open_play_right'
+  ) {
+    // Open Play attacking shape anchored at the breakdown/ruck point
+    const ruckY =
+      formation === 'open_play_left'
+        ? PITCH_BOUNDS.TRAM_TOP_15 // 0.26
+        : formation === 'open_play_right'
+          ? PITCH_BOUNDS.TRAM_BOTTOM_15 // 0.74
+          : 0.50;
+    const openSign = formation === 'open_play_right' ? -1 : 1;
+    const blindSign = -openSign;
+
+    // Breakdown pod (3 forwards) & #9 at base
+    coords.set(1, { x: px(0.01), y: clampY(ruckY - 0.025) });
+    coords.set(4, { x: px(0.012), y: clampY(ruckY + 0.02) });
+    coords.set(6, { x: px(0.025), y: clampY(ruckY) });
+    coords.set(9, { x: px(0.042), y: clampY(ruckY) });
+
+    // Forwards pod ready around the corner on openside
+    coords.set(3, { x: px(0.055), y: clampY(ruckY + openSign * 0.12) });
+    coords.set(5, { x: px(0.06), y: clampY(ruckY + openSign * 0.175) });
+    coords.set(8, { x: px(0.065), y: clampY(ruckY + openSign * 0.23) });
+
+    // Blindside forward / hooker
+    coords.set(2, { x: px(0.05), y: clampY(ruckY + blindSign * 0.12) });
+    coords.set(7, { x: px(0.058), y: clampY(ruckY + blindSign * 0.18) });
+
+    // Backline aligned flat/deep to the openside + blind wing + fullback
+    coords.set(10, { x: px(0.088), y: clampY(ruckY + openSign * 0.16) });
+    coords.set(12, { x: px(0.11), y: clampY(ruckY + openSign * 0.28) });
+    coords.set(13, { x: px(0.132), y: clampY(ruckY + openSign * 0.40) });
+    coords.set(11, { x: px(0.115), y: clampY(formation === 'open_play_right' ? 0.89 : 0.11) });
+    coords.set(14, { x: px(0.145), y: clampY(formation === 'open_play_right' ? 0.11 : 0.89) });
+    coords.set(15, { x: px(0.18), y: 0.50 });
   } else {
     // Lineout (left = top touchline Y=0.055; right = bottom touchline Y=0.945)
     const isTop = formation === 'lineout_left';
     const touchY = isTop ? 0.055 : 0.945;
     const inward = isTop ? 1 : -1;
 
-    const inLineout = LINEOUT_NUMBERS[lineoutSize];
+    const validForwards = new Set([1, 3, 4, 5, 6, 7, 8]);
+    const sanitizedCustom = customLineoutNumbers
+      ? Array.from(new Set(customLineoutNumbers.filter((n) => validForwards.has(n)))).slice(
+          0,
+          lineoutSize,
+        )
+      : [];
+    const inLineout =
+      sanitizedCustom.length > 0 ? sanitizedCustom : LINEOUT_NUMBERS[lineoutSize];
     const lineStart = isTop ? 0.125 : 0.875;
     const lineEnd = isTop ? 0.255 : 0.745;
 
@@ -213,6 +259,7 @@ export function generateFormationPositions(
       config.formation,
       config.lineoutSize,
       config.playersPerTeam,
+      config.customLineoutNumbers,
     );
 
     for (let jersey = 1; jersey <= config.playersPerTeam; jersey++) {
@@ -270,6 +317,24 @@ export function generateFormationPositions(
   } else if (config.formation === 'kickoff') {
     ballX = zoneX;
     ballY = 0.50;
+  } else if (config.formation === 'open_play_left') {
+    ballY = PITCH_BOUNDS.TRAM_TOP_15;
+    if (config.playersPerTeam >= 9) {
+      ballCarrierId = 'home-9';
+      ballX = clampX(zoneX - 0.025);
+    }
+  } else if (config.formation === 'open_play_center') {
+    ballY = 0.50;
+    if (config.playersPerTeam >= 9) {
+      ballCarrierId = 'home-9';
+      ballX = clampX(zoneX - 0.025);
+    }
+  } else if (config.formation === 'open_play_right') {
+    ballY = PITCH_BOUNDS.TRAM_BOTTOM_15;
+    if (config.playersPerTeam >= 9) {
+      ballCarrierId = 'home-9';
+      ballX = clampX(zoneX - 0.025);
+    }
   }
 
   return { players, ballX, ballY, ballCarrierId };

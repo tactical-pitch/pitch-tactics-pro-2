@@ -60,7 +60,10 @@ export type FormationType =
   | 'lineout_left'
   | 'lineout_right'
   | 'dropout_22'
-  | 'dropout_goalline';
+  | 'dropout_goalline'
+  | 'open_play_left'
+  | 'open_play_center'
+  | 'open_play_right';
 
 export type FieldZone =
   | 'own5'
@@ -146,6 +149,7 @@ export interface RoomConfig {
   formation: FormationType;
   zone: FieldZone;
   lineoutSize: LineoutSize;
+  customLineoutNumbers?: number[]; // front-to-back sequence from [1,3,4,5,6,7,8]
 }
 
 export interface RoomStatePayload {
@@ -174,7 +178,8 @@ export type PlayCategory =
   | 'lineout'
   | 'kickoff'
   | 'dropout_22'
-  | 'dropout_goalline';
+  | 'dropout_goalline'
+  | 'open_play';
 
 export type BallTransferKind =
   | 'none'
@@ -197,6 +202,8 @@ export interface PlayStepPlayer {
   jersey: number;
   x: number;
   y: number;
+  /** Optional curved run shape for this step transition ('corner' arcs deep, then straightens onto the ball). */
+  pathStyle?: 'corner';
 }
 
 export interface PlayStepBall {

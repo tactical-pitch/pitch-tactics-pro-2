@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Cast, Check, Copy, Monitor, Smartphone, SplitSquareVertical } from 'lucide-react';
+import { Cast, Check, Copy, Monitor, Smartphone, SplitSquareVertical, Wand2 } from 'lucide-react';
 import { CastScreenModal } from './components/CastScreenModal';
 import { FullScreenButton } from './components/FullScreenButton';
 import { JoinModal } from './components/JoinModal';
 import { PhoneController } from './components/PhoneController';
+import { PlayDesignerModal } from './components/PlayDesignerModal';
 import { TVBroadcastView } from './components/TVBroadcastView';
 import { useFullscreen } from './hooks/useFullscreen';
 import { useRoomSocket } from './hooks/useRoomSocket';
@@ -51,6 +52,7 @@ export default function App() {
   const [copiedLink, setCopiedLink] = useState(false);
   const [mobileHostMode, setMobileHostMode] = useState(false);
   const [desktopCastModalOpen, setDesktopCastModalOpen] = useState(false);
+  const [playDesignerOpen, setPlayDesignerOpen] = useState(false);
 
   const rtcHandlerRef = useRef<((fromClientId: string, signal: unknown) => void) | null>(null);
   const registerRtcHandler = useCallback(
@@ -285,8 +287,12 @@ export default function App() {
                   ? () => setMobileHostMode(true)
                   : undefined
               }
+              onOpenDesigner={() => setPlayDesignerOpen(true)}
             />
           </div>
+        )}
+        {playDesignerOpen && (
+          <PlayDesignerModal onClose={() => setPlayDesignerOpen(false)} />
         )}
       </main>
     );
@@ -355,8 +361,17 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Zone 3: Primary Actions (Cast to Screen & Copy Team Join Link) */}
+        {/* Zone 3: Primary Actions (Play Designer, Cast to Screen & Copy Team Join Link) */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setPlayDesignerOpen(true)}
+            title="Design multi-phase rugby plays with 15 attacking players"
+            className="h-9 px-3 rounded-xl bg-white hover:bg-[#EBF4FE] border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#0F172A] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4]" />
+            <span>Play Designer</span>
+          </button>
           <FullScreenButton compact />
           {activePin && (
             <button
@@ -456,6 +471,7 @@ export default function App() {
                     errorMessage={controllerSocket.errorMessage}
                     onClearError={controllerSocket.clearError}
                     onJoin={handleJoinController}
+                    onOpenDesigner={() => setPlayDesignerOpen(true)}
                   />
                 )}
               </div>
@@ -468,6 +484,10 @@ export default function App() {
           </section>
         )}
       </main>
+
+      {playDesignerOpen && (
+        <PlayDesignerModal onClose={() => setPlayDesignerOpen(false)} />
+      )}
 
       {desktopCastModalOpen && activePin && (
         <CastScreenModal

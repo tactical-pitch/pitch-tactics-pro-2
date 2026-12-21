@@ -917,6 +917,8 @@ export class RoomManager {
           formation: msg.config.formation ?? room.config.formation,
           zone: msg.config.zone ?? room.config.zone,
           lineoutSize: msg.config.lineoutSize ?? room.config.lineoutSize,
+          customLineoutNumbers:
+            msg.config.customLineoutNumbers ?? room.config.customLineoutNumbers,
         };
         room.config = nextConfig;
 
@@ -956,6 +958,8 @@ export class RoomManager {
           formation: msg.config.formation ?? room.config.formation,
           zone: msg.config.zone ?? room.config.zone,
           lineoutSize: msg.config.lineoutSize ?? room.config.lineoutSize,
+          customLineoutNumbers:
+            msg.config.customLineoutNumbers ?? room.config.customLineoutNumbers,
         };
         room.config = nextConfig;
 

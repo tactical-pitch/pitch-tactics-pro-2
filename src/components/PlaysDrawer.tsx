@@ -8,11 +8,11 @@ import {
   LogOut,
   Pencil,
   Play,
-  Plus,
   Radio,
   RefreshCw,
   Save,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -49,6 +49,7 @@ import type {
 } from '../shared/types';
 import { MiniPlayPreview } from './MiniPlayPreview';
 import { PlayConfirmDialog } from './PlayConfirmDialog';
+import { PlayDesignerModal } from './PlayDesignerModal';
 import { PlaySequenceModal } from './PlaySequenceModal';
 
 interface PlaysDrawerProps {
@@ -59,13 +60,14 @@ interface PlaysDrawerProps {
   onClose: () => void;
 }
 
-type FilterTab = 'all' | 'scrum' | 'lineout' | 'kickoff' | 'dropouts' | 'custom';
+type FilterTab = 'all' | 'scrum' | 'lineout' | 'kickoff' | 'open_play' | 'dropouts' | 'custom';
 
 const FILTER_TABS: Array<{ value: FilterTab; label: string }> = [
   { value: 'all', label: 'All' },
   { value: 'scrum', label: 'Scrum' },
   { value: 'lineout', label: 'Lineout' },
-  { value: 'kickoff', label: 'Kick-off' },
+  { value: 'kickoff', label: 'Kick-off / Restart' },
+  { value: 'open_play', label: 'Open Play' },
   { value: 'dropouts', label: 'Dropouts' },
   { value: 'custom', label: 'Custom' },
 ];
@@ -79,6 +81,9 @@ const START_FORMATIONS: Array<{ value: FormationType; label: string }> = [
   { value: 'kickoff', label: 'Kick-off' },
   { value: 'dropout_22', label: '22m Dropout' },
   { value: 'dropout_goalline', label: 'Goal Line' },
+  { value: 'open_play_left', label: 'Open Left' },
+  { value: 'open_play_center', label: 'Open Mid' },
+  { value: 'open_play_right', label: 'Open Right' },
 ];
 
 const ZONES: Array<{ value: FieldZone; label: string }> = [
@@ -163,6 +168,7 @@ export const PlaysDrawer: React.FC<PlaysDrawerProps> = ({
     play: TacticalPlay;
     mode: 'edit' | 'review';
   } | null>(null);
+  const [designerPlay, setDesignerPlay] = useState<TacticalPlay | null | undefined>(undefined);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmState | null>(null);
 
   // Opt-in Google Drive Cloud Sync (Coach only)
@@ -181,13 +187,13 @@ export const PlaysDrawer: React.FC<PlaysDrawerProps> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !sequenceModal && !confirmDialog) {
+      if (e.key === 'Escape' && !sequenceModal && !confirmDialog && designerPlay === undefined) {
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, sequenceModal, confirmDialog]);
+  }, [onClose, sequenceModal, confirmDialog, designerPlay]);
 
   useEffect(() => {
     if (!isCoach) return;
@@ -300,23 +306,6 @@ export const PlaysDrawer: React.FC<PlaysDrawerProps> = ({
     setSaveOpen(false);
     setFilter('custom');
     showNotice(`Saved "${created.name}" to this device`);
-  };
-
-  const handleNewSequence = () => {
-    const draft = createPlayFromRoomState({
-      name: 'New Set-Piece Move',
-      category: getCategoryFromFormation(roomState.config.formation),
-      notes: '',
-      config: roomState.config,
-      players: roomState.players,
-      ball: {
-        x: roomState.ball.x,
-        y: roomState.ball.y,
-        carrierId: roomState.ball.carrierId,
-      },
-      drawings: roomState.drawings,
-    });
-    setSequenceModal({ play: draft, mode: 'edit' });
   };
 
   const handleSaveFromEditor = (updated: TacticalPlay) => {
@@ -647,11 +636,11 @@ export const PlaysDrawer: React.FC<PlaysDrawerProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleNewSequence}
+                onClick={() => setDesignerPlay(null)}
                 className="h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
               >
-                <Plus className="w-3.5 h-3.5 text-[#1A6FC4]" />
-                New Sequence
+                <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4]" />
+                Play Designer
               </button>
             </div>
 
@@ -678,6 +667,7 @@ export const PlaysDrawer: React.FC<PlaysDrawerProps> = ({
                     <option value="scrum">Scrum</option>
                     <option value="lineout">Lineout</option>
                     <option value="kickoff">Kick-off</option>
+                    <option value="open_play">Open Play</option>
                     <option value="dropout_22">22m Dropout</option>
                     <option value="dropout_goalline">Goal Line</option>
                   </select>
@@ -976,6 +966,28 @@ export const PlaysDrawer: React.FC<PlaysDrawerProps> = ({
               : undefined
           }
           onClose={() => setSequenceModal(null)}
+        />
+      )}
+
+      {designerPlay !== undefined && (
+        <PlayDesignerModal
+          initialPlay={designerPlay}
+          onSaved={(saved) => {
+            setCustomPlays(loadLocalCustomPlays());
+            showNotice(`Saved "${saved.name}" to this device`);
+          }}
+          onLoadToPitch={
+            isCoach
+              ? (updated, autoPlay) => {
+                  handleLoadToPitch(updated, autoPlay, true);
+                  setDesignerPlay(undefined);
+                }
+              : undefined
+          }
+          onClose={() => {
+            setCustomPlays(loadLocalCustomPlays());
+            setDesignerPlay(undefined);
+          }}
         />
       )}
 

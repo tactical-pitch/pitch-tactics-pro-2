@@ -21,7 +21,8 @@ import {
 export const PLAY_CATEGORIES: Array<{ value: PlayCategory; label: string }> = [
   { value: 'scrum', label: 'Scrum' },
   { value: 'lineout', label: 'Lineout' },
-  { value: 'kickoff', label: 'Kick-off' },
+  { value: 'kickoff', label: 'Kick-off / Restart' },
+  { value: 'open_play', label: 'Open Play' },
   { value: 'dropout_22', label: '22m Dropout' },
   { value: 'dropout_goalline', label: 'Goal Line' },
 ];
@@ -35,6 +36,9 @@ export const FORMATION_LABELS: Record<FormationType, string> = {
   lineout_right: 'Lineout Right',
   dropout_22: '22m Dropout',
   dropout_goalline: 'Goal Line Dropout',
+  open_play_left: 'Open Play Left',
+  open_play_center: 'Open Play Middle',
+  open_play_right: 'Open Play Right',
 };
 
 export const ZONE_LABELS: Record<FieldZone, string> = {
@@ -80,14 +84,23 @@ export function getCategoryFromFormation(formation: FormationType): PlayCategory
   if (formation === 'lineout_left' || formation === 'lineout_right') {
     return 'lineout';
   }
+  if (
+    formation === 'open_play_left' ||
+    formation === 'open_play_center' ||
+    formation === 'open_play_right'
+  ) {
+    return 'open_play';
+  }
   if (formation === 'dropout_22') return 'dropout_22';
   if (formation === 'dropout_goalline') return 'dropout_goalline';
   return 'kickoff';
 }
 
 export function getFormationAnchorY(formation: FormationType): number {
-  if (formation === 'scrum_left') return PITCH_BOUNDS.TRAM_TOP_15;
-  if (formation === 'scrum_right') return PITCH_BOUNDS.TRAM_BOTTOM_15;
+  if (formation === 'scrum_left' || formation === 'open_play_left') return PITCH_BOUNDS.TRAM_TOP_15;
+  if (formation === 'scrum_right' || formation === 'open_play_right') {
+    return PITCH_BOUNDS.TRAM_BOTTOM_15;
+  }
   if (formation === 'lineout_left') return 0.055;
   if (formation === 'lineout_right') return 0.945;
   return 0.5;
@@ -102,6 +115,14 @@ export function isFormationScrum(formation: FormationType): boolean {
     formation === 'scrum_left' ||
     formation === 'scrum_center' ||
     formation === 'scrum_right'
+  );
+}
+
+export function isFormationOpenPlay(formation: FormationType): boolean {
+  return (
+    formation === 'open_play_left' ||
+    formation === 'open_play_center' ||
+    formation === 'open_play_right'
   );
 }
 
@@ -132,6 +153,71 @@ function easeInOutCubic(t: number): number {
 
 function getCarrierBallOffset(team: TeamSide): { dx: number; dy: number } {
   return { dx: team === 'home' ? 0.015 : -0.015, dy: 0.007 };
+}
+
+/**
+ * Interpolates a player between two step positions.
+ * When `tp.pathStyle === 'corner'`, the runner first sweeps in a smooth rounded arc
+ * slightly deeper behind the breakdown/corner, then turns square and runs straight
+ * forward onto the pass/catch spot (C1-continuous join into the straight finish).
+ */
+export function interpolatePlayerPosition(
+  fp: PlayStepPlayer,
+  tp: PlayStepPlayer,
+  t: number,
+): { x: number; y: number } {
+  if (tp.pathStyle !== 'corner') {
+    return {
+      x: fp.x + (tp.x - fp.x) * t,
+      y: fp.y + (tp.y - fp.y) * t,
+    };
+  }
+
+  const dx = tp.x - fp.x;
+  const dy = tp.y - fp.y;
+  const absDy = Math.abs(dy);
+  const dist = Math.hypot(dx, dy);
+
+  if (dist <= 0.025 || absDy <= 0.02) {
+    return {
+      x: fp.x + dx * t,
+      y: fp.y + dy * t,
+    };
+  }
+
+  const attackDir = tp.team === 'home' ? 1 : -1;
+  const straightLen = Math.min(0.055, Math.max(0.024, dist * 0.25));
+  const midX = clampPitchX(tp.x - attackDir * straightLen);
+  const mid = { x: midX, y: tp.y };
+
+  // Drop slightly deeper behind the corner line so the runner curls square before accelerating.
+  const baseBackX = attackDir === 1 ? Math.min(fp.x, midX) : Math.max(fp.x, midX);
+  const backBow = Math.min(0.065, Math.max(0.032, absDy * 0.26));
+  const ctrlX = clampPitchX(baseBackX - attackDir * backBow);
+  const ctrl = { x: ctrlX, y: tp.y };
+
+  const polyArcLen =
+    Math.hypot(ctrl.x - fp.x, ctrl.y - fp.y) + Math.hypot(mid.x - ctrl.x, mid.y - ctrl.y);
+  const approxArcLen = 0.5 * (Math.hypot(mid.x - fp.x, mid.y - fp.y) + polyArcLen);
+  const actualStraightLen = Math.abs(tp.x - mid.x);
+  const totalLen = approxArcLen + actualStraightLen;
+  const arcFrac =
+    totalLen > 0.0001 ? Math.min(0.76, Math.max(0.55, approxArcLen / totalLen)) : 0.65;
+
+  if (t <= arcFrac) {
+    const s = arcFrac > 0.0001 ? t / arcFrac : 1;
+    const om = 1 - s;
+    return {
+      x: clampPitchX(om * om * fp.x + 2 * om * s * ctrl.x + s * s * mid.x),
+      y: clampPitchY(om * om * fp.y + 2 * om * s * ctrl.y + s * s * mid.y),
+    };
+  }
+
+  const r = (t - arcFrac) / Math.max(0.0001, 1 - arcFrac);
+  return {
+    x: clampPitchX(mid.x + (tp.x - mid.x) * r),
+    y: tp.y,
+  };
 }
 
 export interface EvaluatedPlayFrame {
@@ -207,12 +293,13 @@ export function evaluatePlayAtTime(
 
   const players: PlayStepPlayer[] = toStep.players.map((tp) => {
     const fp = fromMap.get(tp.id) ?? tp;
+    const pos = interpolatePlayerPosition(fp, tp, eased);
     return {
       id: tp.id,
       team: tp.team,
       jersey: tp.jersey,
-      x: fp.x + (tp.x - fp.x) * eased,
-      y: fp.y + (tp.y - fp.y) * eased,
+      x: pos.x,
+      y: pos.y,
     };
   });
 
@@ -397,13 +484,17 @@ export function remapPlayToAnchor(
         formation: targetAnchor.formation ?? play.anchorConfig.formation,
         zone: targetAnchor.zone ?? play.anchorConfig.zone,
         lineoutSize: targetAnchor.lineoutSize ?? play.anchorConfig.lineoutSize,
+        customLineoutNumbers:
+          targetAnchor.customLineoutNumbers ?? play.anchorConfig.customLineoutNumbers,
       }
     : { ...play.anchorConfig };
 
   const sameAnchor =
     effectiveConfig.formation === play.anchorConfig.formation &&
     effectiveConfig.zone === play.anchorConfig.zone &&
-    effectiveConfig.lineoutSize === play.anchorConfig.lineoutSize;
+    effectiveConfig.lineoutSize === play.anchorConfig.lineoutSize &&
+    JSON.stringify(effectiveConfig.customLineoutNumbers ?? []) ===
+      JSON.stringify(play.anchorConfig.customLineoutNumbers ?? []);
 
   const remappedSteps: PlayStep[] = play.steps.map((step) => {
     const players = sameAnchor
@@ -559,6 +650,9 @@ const VALID_FORMATIONS = new Set<FormationType>([
   'lineout_right',
   'dropout_22',
   'dropout_goalline',
+  'open_play_left',
+  'open_play_center',
+  'open_play_right',
 ]);
 const VALID_ZONES = new Set<FieldZone>([
   'own5',
@@ -602,12 +696,23 @@ export function sanitizeTacticalPlay(raw: unknown): TacticalPlay | null {
       ? Math.max(1, Math.min(15, Math.round(Number(anchorRaw.playersPerTeam))))
       : 15;
 
+  const customLineoutNumbers = Array.isArray(anchorRaw?.customLineoutNumbers)
+    ? Array.from(
+        new Set(
+          anchorRaw.customLineoutNumbers
+            .map((n) => Math.round(Number(n)))
+            .filter((n) => [1, 3, 4, 5, 6, 7, 8].includes(n)),
+        ),
+      ).slice(0, lineoutSize)
+    : undefined;
+
   const anchorConfig: RoomConfig = {
     twoTeams,
     playersPerTeam,
     formation,
     zone,
     lineoutSize,
+    ...(customLineoutNumbers && customLineoutNumbers.length > 0 ? { customLineoutNumbers } : {}),
   };
 
   if (!Array.isArray(obj.steps) || obj.steps.length === 0) return null;
@@ -623,13 +728,17 @@ export function sanitizeTacticalPlay(raw: unknown): TacticalPlay | null {
       .map((p) => {
         const team: TeamSide = p.team === 'away' ? 'away' : 'home';
         const jersey = Math.max(1, Math.min(15, Math.round(Number(p.jersey) || 1)));
-        return {
+        const player: PlayStepPlayer = {
           id: typeof p.id === 'string' ? p.id : `${team}-${jersey}`,
           team,
           jersey,
           x: clampPitchX(Number(p.x) || 0.5),
           y: clampPitchY(Number(p.y) || 0.5),
         };
+        if (p.pathStyle === 'corner') {
+          player.pathStyle = 'corner';
+        }
+        return player;
       });
 
     const ballRaw = (s.ball ?? {}) as Record<string, unknown>;
@@ -717,7 +826,7 @@ export function sanitizeTacticalPlay(raw: unknown): TacticalPlay | null {
     name: obj.name.trim().slice(0, 48) || 'Untitled Play',
     category:
       obj.category &&
-      ['scrum', 'lineout', 'kickoff', 'dropout_22', 'dropout_goalline'].includes(
+      ['scrum', 'lineout', 'kickoff', 'dropout_22', 'dropout_goalline', 'open_play'].includes(
         String(obj.category),
       )
         ? (obj.category as PlayCategory)
@@ -728,6 +837,186 @@ export function sanitizeTacticalPlay(raw: unknown): TacticalPlay | null {
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
     anchorConfig,
     steps,
+  };
+}
+
+/**
+ * Enforces rugby's no-forward-pass law on a generated phase step.
+ * For Home attacking Left -> Right (+X), when ballTransfer.kind === 'pass',
+ * the receiver at catch position must be flat or behind the passer relative to the
+ * previous phase's release point (or passer's current position if moving together).
+ * Kicks, throws (lineout), carries, and ruck recycles are exempt.
+ */
+export function enforceNoForwardPass(params: {
+  prevPlayers: PlayStepPlayer[];
+  nextPlayers: PlayStepPlayer[];
+  ballTransfer: BallTransfer | null;
+  ball: PlayStepBall;
+}): { players: PlayStepPlayer[]; ball: PlayStepBall; correctionNote: string | null } {
+  const { prevPlayers, ballTransfer } = params;
+  const players = params.nextPlayers.map((p) => ({ ...p }));
+  let ball: PlayStepBall = { ...params.ball };
+
+  if (
+    !ballTransfer ||
+    ballTransfer.kind !== 'pass' ||
+    !ballTransfer.fromPlayerId ||
+    !ballTransfer.toPlayerId ||
+    ballTransfer.fromPlayerId === ballTransfer.toPlayerId
+  ) {
+    return { players, ball, correctionNote: null };
+  }
+
+  const passerPrev = prevPlayers.find((p) => p.id === ballTransfer.fromPlayerId);
+  const passerCurr = players.find((p) => p.id === ballTransfer.fromPlayerId);
+  const receiverIdx = players.findIndex((p) => p.id === ballTransfer.toPlayerId);
+  if (receiverIdx === -1 || (!passerPrev && !passerCurr)) {
+    return { players, ball, correctionNote: null };
+  }
+
+  const receiver = players[receiverIdx];
+  const attackDir = receiver.team === 'home' ? 1 : -1;
+  // Pass must travel flat/backward from the release point (prefer passer's previous/release spot
+  // unless passer also carried forward slightly before passing).
+  const releaseX =
+    passerPrev && passerCurr
+      ? attackDir === 1
+        ? Math.max(passerPrev.x, passerCurr.x)
+        : Math.min(passerPrev.x, passerCurr.x)
+      : (passerCurr?.x ?? passerPrev!.x);
+
+  const forwardDelta = (receiver.x - releaseX) * attackDir;
+  if (forwardDelta > 0.006) {
+    const correctedX = clampPitchX(releaseX - attackDir * 0.014);
+    players[receiverIdx] = { ...receiver, x: correctedX };
+    if (ball.carrierId === receiver.id) {
+      const off = getCarrierBallOffset(receiver.team);
+      ball = {
+        ...ball,
+        x: clampPitchX(correctedX + off.dx),
+        y: clampPitchY(receiver.y + off.dy),
+      };
+    }
+    return {
+      players,
+      ball,
+      correctionNote: `Adjusted #${receiver.jersey} slightly deeper to keep pass from #${
+        (passerCurr ?? passerPrev)!.jersey
+      } flat/backward.`,
+    };
+  }
+
+  return { players, ball, correctionNote: null };
+}
+
+/** Normalized X distance equal to 10 meters on the 100m rugby pitch (TRY_LEFT=0.10 .. TRY_RIGHT=0.90). */
+export const TEN_METERS_X = 0.08;
+
+/**
+ * Ensures a ball carry off a pass from #9 or #10 gains at least 10m (+0.08 X) across the
+ * advantage line (capped at the opponent try line). Keeps static-locked players fixed and
+ * brings tight support/cleaners forward with the carrier to the new breakdown spot.
+ */
+export function enforceTenMeterCarryGain(params: {
+  prevPlayers: PlayStepPlayer[];
+  nextPlayers: PlayStepPlayer[];
+  ballTransfer: BallTransfer | null;
+  ball: PlayStepBall;
+  receivedFromJersey: number | null;
+  ballOnGround?: boolean;
+  lockedPlayerIds?: Set<string>;
+}): { players: PlayStepPlayer[]; ball: PlayStepBall; correctionNote: string | null } {
+  const { prevPlayers, ballTransfer, receivedFromJersey, ballOnGround, lockedPlayerIds } = params;
+  const players = params.nextPlayers.map((p) => ({ ...p }));
+  let ball: PlayStepBall = { ...params.ball };
+
+  if (
+    (receivedFromJersey !== 9 && receivedFromJersey !== 10) ||
+    !ballTransfer ||
+    ballTransfer.kind !== 'carry'
+  ) {
+    return { players, ball, correctionNote: null };
+  }
+
+  const carrierId = ballTransfer.toPlayerId ?? ballTransfer.fromPlayerId ?? ball.carrierId;
+  if (!carrierId || lockedPlayerIds?.has(carrierId)) {
+    return { players, ball, correctionNote: null };
+  }
+
+  const prevCarrier = prevPlayers.find((p) => p.id === carrierId);
+  const carrierIdx = players.findIndex((p) => p.id === carrierId);
+  if (!prevCarrier || carrierIdx === -1) {
+    return { players, ball, correctionNote: null };
+  }
+
+  const carrier = players[carrierIdx];
+  const attackDir = carrier.team === 'home' ? 1 : -1;
+  const tryLineX = carrier.team === 'home' ? PITCH_BOUNDS.TRY_RIGHT : PITCH_BOUNDS.TRY_LEFT;
+
+  // Don't pull a carrier backward if they already started on or past the opponent try line.
+  if ((tryLineX - prevCarrier.x) * attackDir <= 0.004) {
+    return { players, ball, correctionNote: null };
+  }
+
+  const rawTargetX = prevCarrier.x + attackDir * TEN_METERS_X;
+  const cappedAtTryLine = (rawTargetX - tryLineX) * attackDir > 0.002;
+  const targetX = clampPitchX(
+    attackDir === 1 ? Math.min(tryLineX, rawTargetX) : Math.max(tryLineX, rawTargetX),
+  );
+
+  const actualGain = (carrier.x - prevCarrier.x) * attackDir;
+  const desiredGain = (targetX - prevCarrier.x) * attackDir;
+  if (actualGain >= desiredGain - 0.004) {
+    return { players, ball, correctionNote: null };
+  }
+
+  const origCarrierX = carrier.x;
+  const origCarrierY = carrier.y;
+  const dx = targetX - origCarrierX;
+
+  players[carrierIdx] = { ...carrier, x: clampPitchX(origCarrierX + dx) };
+
+  // Move nearby unlocked cleaners/tight support with the carrier to the new breakdown spot.
+  for (let i = 0; i < players.length; i++) {
+    if (i === carrierIdx) continue;
+    const p = players[i];
+    if (lockedPlayerIds?.has(p.id)) continue;
+    if (
+      p.team === carrier.team &&
+      p.jersey === receivedFromJersey &&
+      !ballOnGround &&
+      (origCarrierX - p.x) * attackDir > 0.03
+    ) {
+      continue;
+    }
+    if (Math.hypot(p.x - origCarrierX, p.y - origCarrierY) <= 0.055) {
+      players[i] = { ...p, x: clampPitchX(p.x + dx) };
+    }
+  }
+
+  if (ball.carrierId === carrier.id) {
+    const off = getCarrierBallOffset(carrier.team);
+    ball = {
+      ...ball,
+      x: clampPitchX(players[carrierIdx].x + off.dx),
+      y: clampPitchY(players[carrierIdx].y + off.dy),
+    };
+  } else if (
+    ball.carrierId === null &&
+    Math.hypot(ball.x - origCarrierX, ball.y - origCarrierY) <= 0.06
+  ) {
+    ball = {
+      ...ball,
+      x: clampPitchX(ball.x + dx),
+    };
+  }
+
+  return {
+    players,
+    ball,
+    correctionNote: cappedAtTryLine
+      ? `Adjusted #${carrier.jersey}'s carry off #${receivedFromJersey} up to the try line.`
+      : `Added +10m advantage-line carry for #${carrier.jersey} off #${receivedFromJersey}'s pass.`,
   };
 }
 
@@ -748,16 +1037,30 @@ function makeBasePlayers(config: RoomConfig): PlayStepPlayer[] {
 
 function shiftPlayers(
   base: PlayStepPlayer[],
-  deltas: Record<string, { dx?: number; dy?: number; x?: number; y?: number }>,
+  deltas: Record<
+    string,
+    { dx?: number; dy?: number; x?: number; y?: number; pathStyle?: 'corner' }
+  >,
 ): PlayStepPlayer[] {
   return base.map((p) => {
+    const clean: PlayStepPlayer = {
+      id: p.id,
+      team: p.team,
+      jersey: p.jersey,
+      x: p.x,
+      y: p.y,
+    };
     const d = deltas[p.id];
-    if (!d) return { ...p };
-    return {
-      ...p,
+    if (!d) return clean;
+    const next: PlayStepPlayer = {
+      ...clean,
       x: clampPitchX(d.x !== undefined ? d.x : p.x + (d.dx ?? 0)),
       y: clampPitchY(d.y !== undefined ? d.y : p.y + (d.dy ?? 0)),
     };
+    if (d.pathStyle === 'corner') {
+      next.pathStyle = 'corner';
+    }
+    return next;
   });
 }
 
@@ -822,10 +1125,10 @@ function buildBackLineoutWrap(): TacticalPlay {
     'home-12': { x: ruckX - 0.015, y: ruckY + 0.025 },
     'home-13': { x: ruckX - 0.018, y: ruckY - 0.025 },
     'home-9': { x: ruckX - 0.042, y: ruckY + 0.01 },
-    // #5, #7, #4 wrap around the corner in a pod
-    'home-5': { x: ruckX - 0.03, y: 0.56 },
-    'home-7': { x: ruckX - 0.045, y: 0.61 },
-    'home-4': { x: ruckX - 0.06, y: 0.66 },
+    // #5, #7, #4 wrap around the corner in a pod (arc deeper, then straighten square onto the ball)
+    'home-5': { x: ruckX - 0.03, y: 0.56, pathStyle: 'corner' },
+    'home-7': { x: ruckX - 0.045, y: 0.61, pathStyle: 'corner' },
+    'home-4': { x: ruckX - 0.06, y: 0.66, pathStyle: 'corner' },
     'away-12': { x: ruckX + 0.02, y: ruckY + 0.01 },
     'away-13': { x: ruckX + 0.025, y: ruckY - 0.02 },
   });

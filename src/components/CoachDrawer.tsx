@@ -43,8 +43,8 @@ const PHASES: Array<{ value: CoachPhase; label: string }> = [
   { value: 'scrum', label: '1. Scrum' },
   { value: 'lineout', label: '2. Lineout' },
   { value: 'kickoff', label: '3. Kick-off' },
-  { value: 'dropout_22', label: '4. 22m Dropout' },
-  { value: 'dropout_goalline', label: '5. Goal Line Dropout' },
+  { value: 'dropout_22', label: '22m Dropout' },
+  { value: 'dropout_goalline', label: 'Goal Line' },
 ];
 
 const ZONES: Array<{ value: FieldZone; label: string }> = [
@@ -220,11 +220,11 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
           <button
             type="button"
             onClick={() => setPlaysDrawerOpen(true)}
-            title="Open saved tactical plays and sequences"
+            title="Load saved tactical plays onto the live pitch"
             className="h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC] text-xs font-bold text-[#0F172A] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
           >
             <BookOpen className="w-3.5 h-3.5 text-[#1A6FC4]" />
-            <span>Plays</span>
+            <span>Playbook</span>
           </button>
 
           {onOpenCast && (
