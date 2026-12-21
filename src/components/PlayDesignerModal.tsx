@@ -773,12 +773,22 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
         }),
       });
 
-      const data = (await response.json()) as {
+      const rawText = await response.text();
+      let data: {
         steps?: PlayStep[];
         rationale?: string;
         corrections?: string[];
         error?: string;
-      };
+      } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+      } catch {
+        throw new Error(
+          response.status >= 500
+            ? 'The server took too long or returned an invalid response. Please try again in a moment.'
+            : 'Unexpected response from the server. Hard-refresh this page and try again.',
+        );
+      }
 
       if (!response.ok || !Array.isArray(data.steps) || data.steps.length === 0) {
         throw new Error(data.error || 'Could not generate this phase.');

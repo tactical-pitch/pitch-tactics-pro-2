@@ -85,6 +85,17 @@ async function startServer() {
     }
   });
 
+  app.use('/api', (req, res) => {
+    if (req.path === '/plays/transcribe-voice') {
+      res.status(410).json({
+        error:
+          'Voice-to-text now runs directly in your browser. Hard-refresh this page to load the latest version.',
+      });
+      return;
+    }
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   const server = http.createServer(app);
 
   // Real-time WebSocket Server attached to HTTP server on port 3000.
