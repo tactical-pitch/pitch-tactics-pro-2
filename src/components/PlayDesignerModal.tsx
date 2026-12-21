@@ -18,6 +18,7 @@ import {
   Square,
   Trash2,
   Undo2,
+  Users,
   Wand2,
   X,
 } from 'lucide-react';
@@ -36,6 +37,16 @@ import {
   TRANSFER_LABELS,
   ZONE_LABELS,
 } from '../shared/plays';
+import {
+  ATTACK_SHAPE_OPTIONS,
+  generateLocalRugbyPhase,
+  PHASE_ACTION_PRESETS,
+  SUPPORT_FOCUS_OPTIONS,
+  syncSupportForStep,
+  type AttackShape,
+  type PhaseActionPreset,
+  type SupportFocus,
+} from '../shared/rugbyEngine';
 import type {
   BallTransferKind,
   DrawingColor,
@@ -151,6 +162,9 @@ interface PhaseDraft {
   description: string;
   playerInstructions: Record<string, string>;
   autoFillUnmentioned: boolean;
+  attackShape?: AttackShape;
+  supportFocus?: SupportFocus;
+  actionPreset?: PhaseActionPreset;
   steps: PlayStep[];
   rationale: string;
   corrections: string[];
@@ -163,6 +177,9 @@ function createEmptyPhase(index: number): PhaseDraft {
     description: '',
     playerInstructions: {},
     autoFillUnmentioned: true,
+    attackShape: '1-3-3-1',
+    supportFocus: 'fold_corner',
+    actionPreset: 'auto',
     steps: [],
     rationale: '',
     corrections: [],
@@ -719,7 +736,96 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     };
   }, []);
 
-  const handleGeneratePhase = async (descriptionOverride?: string, targetPhaseIdx?: number) => {
+  const handleBuildLocalPhase = (descriptionOverride?: string, targetPhaseIdx?: number) => {
+    const idxToBuild = targetPhaseIdx ?? activePhaseIdx;
+    const targetPhase = phasesRef.current[idxToBuild] ?? phases[idxToBuild];
+    if (!targetPhase || generating) return;
+    setGenError(null);
+
+    const effectiveDesc =
+      descriptionOverride !== undefined ? descriptionOverride : targetPhase.description;
+    const apiMode: 'text' | 'players' = targetPhase.mode === 'players' ? 'players' : 'text';
+    const hasPresetAction = Boolean(targetPhase.actionPreset && targetPhase.actionPreset !== 'auto');
+    const hasPlayerNotes = Object.values(targetPhase.playerInstructions).some(
+      (v) => v.trim().length > 0,
+    );
+
+    if (apiMode === 'text' && !effectiveDesc.trim() && !hasPresetAction) {
+      setGenError('Pick a Quick Action above, type a rugby cue, or record a voice note first.');
+      return;
+    }
+    if (apiMode === 'players' && !effectiveDesc.trim() && !hasPlayerNotes && !hasPresetAction) {
+      setGenError('Enter an instruction for at least one player or pick a Quick Action.');
+      return;
+    }
+
+    const prevStep = getPreviousStepForPhase(idxToBuild);
+    setIsPlaying(false);
+    setPlayTime(0);
+
+    try {
+      const result = generateLocalRugbyPhase({
+        formation: effectiveConfig.formation,
+        zone: effectiveConfig.zone,
+        lineoutOrder: phase === 'lineout' ? lineoutOrder : undefined,
+        phaseNumber: idxToBuild + 1,
+        mode: apiMode,
+        description: effectiveDesc,
+        playerInstructions: targetPhase.playerInstructions,
+        autoFillUnmentioned: targetPhase.autoFillUnmentioned,
+        attackShape: targetPhase.attackShape ?? '1-3-3-1',
+        supportFocus: targetPhase.supportFocus ?? 'fold_corner',
+        actionPreset: targetPhase.actionPreset ?? 'auto',
+        previousStep: {
+          players: prevStep.players,
+          ball: prevStep.ball,
+          label: prevStep.label,
+          ballTransfer: prevStep.ballTransfer,
+        },
+      });
+
+      setPhases((prev) =>
+        prev.map((ph, idx) =>
+          idx === idxToBuild
+            ? {
+                ...ph,
+                description: effectiveDesc,
+                steps: result.steps,
+                rationale: result.rationale,
+                corrections: result.corrections,
+              }
+            : ph,
+        ),
+      );
+
+      const firstBeatFlatIdx = getFlatStartIdxForPhase(idxToBuild);
+      setActiveFlatStepIdx(firstBeatFlatIdx + result.steps.length - 1);
+      notify(
+        `Phase ${idxToBuild + 1} built instantly (${result.steps.length} beat${
+          result.steps.length === 1 ? '' : 's'
+        })`,
+      );
+    } catch (err) {
+      setGenError(err instanceof Error ? err.message : 'Could not build this phase.');
+    }
+  };
+
+  const handleSyncSupport = () => {
+    const shape = activePhase?.attackShape ?? '1-3-3-1';
+    const focus = activePhase?.supportFocus ?? 'fold_corner';
+    setIsPlaying(false);
+    setPlayTime(0);
+    updateFlatStep(activeFlatStepIdx, (step) =>
+      syncSupportForStep({
+        step,
+        attackShape: shape,
+        supportFocus: focus,
+      }),
+    );
+    notify(`Synced support (${shape})`);
+  };
+
+  const handleRefineWithAI = async (descriptionOverride?: string, targetPhaseIdx?: number) => {
     const idxToBuild = targetPhaseIdx ?? activePhaseIdx;
     const targetPhase = phases[idxToBuild];
     if (!targetPhase || generating) return;
@@ -923,7 +1029,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
             notify(`Phase ${targetIdx + 1} voice note ready`);
           }
           if (autoBuildRef.current && (hasNewSpeech || manualStopRef.current)) {
-            void handleGeneratePhase(captured, targetIdx);
+            handleBuildLocalPhase(captured, targetIdx);
           }
         }
       };
@@ -1882,6 +1988,15 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 >
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
+                <button
+                  type="button"
+                  onClick={handleSyncSupport}
+                  title="Sync off-the-ball cleaners, #9, pods & backfield around the ball"
+                  className="h-8 px-2 rounded-lg text-[11px] font-semibold border bg-[#EBF4FE] hover:bg-[#DBEAFE] text-[#1558B0] border-[#9EC8F8] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Sync</span>
+                </button>
                 {tool === 'arrow' && (
                   <>
                     {DRAW_COLORS.map((c) => (
@@ -2299,6 +2414,80 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   </div>
                 )}
 
+                {/* Quick Rugby Action & Shape Controls (Zero AI / Instant) */}
+                <div className="flex flex-col gap-2 pt-0.5">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
+                      Quick Action
+                    </span>
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                      {PHASE_ACTION_PRESETS.map((preset) => {
+                        const selected = (activePhase.actionPreset ?? 'auto') === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() =>
+                              updateActivePhase((ph) => ({
+                                ...ph,
+                                actionPreset: preset.value,
+                              }))
+                            }
+                            className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                              selected
+                                ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
+                                : 'bg-white text-[#475569] border-[#E2E8F0] hover:border-[#9EC8F8]'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="flex flex-col gap-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
+                      <span>Attack Shape</span>
+                      <select
+                        value={activePhase.attackShape ?? '1-3-3-1'}
+                        onChange={(e) =>
+                          updateActivePhase((ph) => ({
+                            ...ph,
+                            attackShape: e.target.value as AttackShape,
+                          }))
+                        }
+                        className="h-8 px-2 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] text-xs font-semibold normal-case tracking-normal text-[#0F172A] focus:bg-white focus:border-[#1A6FC4] focus:outline-none"
+                      >
+                        {ATTACK_SHAPE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
+                      <span>Off-Ball Support</span>
+                      <select
+                        value={activePhase.supportFocus ?? 'fold_corner'}
+                        onChange={(e) =>
+                          updateActivePhase((ph) => ({
+                            ...ph,
+                            supportFocus: e.target.value as SupportFocus,
+                          }))
+                        }
+                        className="h-8 px-2 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] text-xs font-semibold normal-case tracking-normal text-[#0F172A] focus:bg-white focus:border-[#1A6FC4] focus:outline-none"
+                      >
+                        {SUPPORT_FOCUS_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
                 {/* Auto-fill Toggle */}
                 <label className="flex items-start gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] cursor-pointer select-none">
                   <input
@@ -2318,27 +2507,37 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   </span>
                 </label>
 
-                {/* Generate CTA */}
+                {/* Primary Instant Build CTA + Optional AI Refine */}
                 <div className="flex flex-col gap-2">
                   <button
                     type="button"
                     disabled={generating || isRecordingVoice}
-                    onClick={() => handleGeneratePhase()}
+                    onClick={() => handleBuildLocalPhase()}
                     className="w-full h-10 rounded-xl bg-[#181818] hover:bg-[#0D0D0D] disabled:opacity-60 text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+                  >
+                    <Users className="w-4 h-4 text-[#62A9F1]" />
+                    <span>
+                      {activePhase.steps.length > 0
+                        ? `Rebuild Phase ${activePhaseIdx + 1}`
+                        : `Build Phase ${activePhaseIdx + 1}`}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={generating || isRecordingVoice}
+                    onClick={() => void handleRefineWithAI()}
+                    className="w-full h-8 rounded-xl bg-white hover:bg-[#F8FAFC] border border-[#CBD5E1] disabled:opacity-55 text-[#475569] hover:text-[#0F172A] text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                   >
                     {generating ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin text-[#62A9F1]" />
-                        <span>Building Phase {activePhaseIdx + 1}…</span>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1A6FC4]" />
+                        <span>Refining with AI…</span>
                       </>
                     ) : (
                       <>
-                        <Wand2 className="w-4 h-4 text-[#62A9F1]" />
-                        <span>
-                          {activePhase.steps.length > 0
-                            ? `Regenerate Phase ${activePhaseIdx + 1}`
-                            : `Generate Phase ${activePhaseIdx + 1}`}
-                        </span>
+                        <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4]" />
+                        <span>Refine with AI (optional)</span>
                       </>
                     )}
                   </button>
