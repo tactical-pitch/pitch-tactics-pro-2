@@ -1715,7 +1715,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       {view === 'design' && (
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 p-3 sm:p-4 overflow-y-auto lg:overflow-hidden">
           {/* Left: Pitch Stage + Timeline + Controls */}
-          <div className="flex-1 min-w-0 min-h-[260px] flex flex-col gap-2.5">
+          <div className="shrink-0 lg:shrink lg:flex-1 lg:min-h-0 min-w-0 flex flex-col gap-2.5">
             {/* Play Name & Canvas Quick Info */}
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1740,7 +1740,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
             </div>
 
             {/* Pitch Canvas */}
-            <div className="flex-1 min-h-[200px] flex items-center justify-center">
+            <div className="w-full lg:flex-1 lg:min-h-0 flex items-center justify-center">
               <div className="w-full max-w-5xl aspect-video rounded-2xl overflow-hidden border border-[#CBD5E1] bg-[#0B3D20] shadow-lg relative">
                 <canvas
                   ref={designCanvasRef}
@@ -1961,7 +1961,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
           </div>
 
           {/* Right: Phase Script & Per-Player Action Builder */}
-          <aside className="w-full lg:w-[370px] shrink-0 bg-white border border-[#E2E8F0] rounded-2xl p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex flex-col gap-3 overflow-y-auto max-h-[55vh] lg:max-h-full">
+          <aside className="w-full lg:w-[370px] shrink-0 bg-white border border-[#E2E8F0] rounded-2xl p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex flex-col gap-3 lg:overflow-y-auto lg:max-h-full">
             {/* Phase Selector Tabs */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-[#E2E8F0] shrink-0">
               {phases.map((ph, idx) => {
