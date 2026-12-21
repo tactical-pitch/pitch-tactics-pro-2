@@ -1,0 +1,400 @@
+import {
+  type BallTransfer,
+  type PlayStepPlayer,
+  type TelestratorDrawing,
+  COLORS,
+  PITCH_BOUNDS,
+} from '../shared/types';
+
+export interface RenderPitchOptions {
+  width: number;
+  height: number;
+  players: PlayStepPlayer[];
+  ball: { x: number; y: number; z: number; carrierId: string | null };
+  drawings?: TelestratorDrawing[];
+  highlightPlayerId?: string | null;
+  pendingLinkFromId?: string | null;
+  activeTransfer?: BallTransfer | null;
+  transferPreview?: {
+    fromX: number;
+    fromY: number;
+    toX: number;
+    toY: number;
+    kind: BallTransfer['kind'];
+    stepNumber?: number;
+  } | null;
+  compact?: boolean;
+  bannerTitle?: string;
+  bannerSubtitle?: string;
+  topOffsetPx?: number;
+  bottomOffsetPx?: number;
+}
+
+/**
+ * Shared pure Canvas 2D renderer matching PitchCanvas.tsx's locked CN turf,
+ * goalposts, team jersey colors, ball oval & shadow, and telestrator arrows.
+ * Used by Sequence Editor, Player Review Player, and Video Exporter.
+ */
+export function renderRugbyPitchFrame(
+  ctx: CanvasRenderingContext2D,
+  opts: RenderPitchOptions,
+): void {
+  const { width: fullW, height: fullH } = opts;
+  const topOffset = opts.topOffsetPx ?? 0;
+  const bottomOffset = opts.bottomOffsetPx ?? 0;
+  const w = fullW;
+  const h = fullH - topOffset - bottomOffset;
+
+  ctx.save();
+  ctx.fillStyle = COLORS.BLACK_DEEP;
+  ctx.fillRect(0, 0, fullW, fullH);
+
+  ctx.translate(0, topOffset);
+
+  // 1. Surround Turf
+  ctx.fillStyle = COLORS.TURF_SURROUND;
+  ctx.fillRect(0, 0, w, h);
+
+  // 2. Mowed Vertical Turf Stripes
+  const leftX = PITCH_BOUNDS.DEAD_BALL_LEFT * w;
+  const rightX = PITCH_BOUNDS.DEAD_BALL_RIGHT * w;
+  const topY = PITCH_BOUNDS.TOUCH_TOP * h;
+  const bottomY = PITCH_BOUNDS.TOUCH_BOTTOM * h;
+  const fieldH = bottomY - topY;
+  const tryLeftX = PITCH_BOUNDS.TRY_LEFT * w;
+  const tryRightX = PITCH_BOUNDS.TRY_RIGHT * w;
+  const stripeW = (tryRightX - tryLeftX) / 10;
+
+  ctx.fillStyle = COLORS.TURF_STRIPE_DARK;
+  ctx.fillRect(leftX, topY, tryLeftX - leftX, fieldH);
+
+  for (let i = 0; i < 10; i++) {
+    ctx.fillStyle = i % 2 === 0 ? COLORS.TURF_STRIPE_LIGHT : COLORS.TURF_STRIPE_DARK;
+    ctx.fillRect(tryLeftX + i * stripeW, topY, stripeW + 0.5, fieldH);
+  }
+
+  ctx.fillStyle = COLORS.TURF_STRIPE_LIGHT;
+  ctx.fillRect(tryRightX, topY, rightX - tryRightX, fieldH);
+
+  // 3. Markings
+  const lineAlpha = 'rgba(255, 255, 255, 0.88)';
+  const dashedAlpha = 'rgba(255, 255, 255, 0.56)';
+  ctx.strokeStyle = lineAlpha;
+  ctx.lineWidth = Math.max(1.2, w * 0.0016);
+  ctx.setLineDash([]);
+  ctx.strokeRect(leftX, topY, rightX - leftX, fieldH);
+
+  for (const vx of [
+    PITCH_BOUNDS.TRY_LEFT,
+    PITCH_BOUNDS.TWENTY_TWO_LEFT,
+    PITCH_BOUNDS.HALFWAY,
+    PITCH_BOUNDS.TWENTY_TWO_RIGHT,
+    PITCH_BOUNDS.TRY_RIGHT,
+  ]) {
+    ctx.beginPath();
+    ctx.moveTo(vx * w, topY);
+    ctx.lineTo(vx * w, bottomY);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = lineAlpha;
+  ctx.beginPath();
+  ctx.arc(PITCH_BOUNDS.HALFWAY * w, 0.5 * h, Math.max(2.2, w * 0.003), 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = dashedAlpha;
+  ctx.lineWidth = Math.max(1, w * 0.0012);
+  ctx.setLineDash([Math.max(4, w * 0.006), Math.max(4, w * 0.006)]);
+  for (const vx of [
+    PITCH_BOUNDS.FIVE_M_LEFT,
+    PITCH_BOUNDS.TEN_M_LEFT,
+    PITCH_BOUNDS.TEN_M_RIGHT,
+    PITCH_BOUNDS.FIVE_M_RIGHT,
+  ]) {
+    ctx.beginPath();
+    ctx.moveTo(vx * w, topY);
+    ctx.lineTo(vx * w, bottomY);
+    ctx.stroke();
+  }
+  for (const hy of [
+    PITCH_BOUNDS.TRAM_TOP_5,
+    PITCH_BOUNDS.TRAM_TOP_15,
+    PITCH_BOUNDS.TRAM_BOTTOM_15,
+    PITCH_BOUNDS.TRAM_BOTTOM_5,
+  ]) {
+    ctx.beginPath();
+    ctx.moveTo(tryLeftX, hy * h);
+    ctx.lineTo(tryRightX, hy * h);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  if (!opts.compact) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.font = `700 ${Math.max(9, Math.round(w * 0.009))}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    const marks: Array<[number, string]> = [
+      [PITCH_BOUNDS.TRY_LEFT, 'TRY'],
+      [PITCH_BOUNDS.TWENTY_TWO_LEFT, '22'],
+      [PITCH_BOUNDS.TEN_M_LEFT, '10'],
+      [PITCH_BOUNDS.HALFWAY, '50'],
+      [PITCH_BOUNDS.TEN_M_RIGHT, '10'],
+      [PITCH_BOUNDS.TWENTY_TWO_RIGHT, '22'],
+      [PITCH_BOUNDS.TRY_RIGHT, 'TRY'],
+    ];
+    for (const [lx, text] of marks) {
+      ctx.fillText(text, lx * w, topY - Math.max(3, h * 0.007));
+    }
+  }
+
+  // 4. Goalposts
+  const drawPost = (gxNorm: number, outDir: number) => {
+    const gx = gxNorm * w;
+    const gy1 = PITCH_BOUNDS.GOALPOST_TOP_Y * h;
+    const gy2 = PITCH_BOUNDS.GOALPOST_BOTTOM_Y * h;
+    const r = Math.max(3, w * 0.004);
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = Math.max(2, w * 0.0022);
+    ctx.beginPath();
+    ctx.moveTo(gx, gy1);
+    ctx.lineTo(gx, gy2);
+    ctx.moveTo(gx, gy1);
+    ctx.lineTo(gx + outDir * Math.max(5, w * 0.007), gy1);
+    ctx.moveTo(gx, gy2);
+    ctx.lineTo(gx + outDir * Math.max(5, w * 0.007), gy2);
+    ctx.stroke();
+
+    for (const gy of [gy1, gy2]) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = COLORS.BLACK_DEEP;
+      ctx.lineWidth = Math.max(1.2, w * 0.0014);
+      ctx.beginPath();
+      ctx.arc(gx, gy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  };
+  drawPost(PITCH_BOUNDS.TRY_LEFT, -1);
+  drawPost(PITCH_BOUNDS.TRY_RIGHT, 1);
+
+  // 5. Drawings
+  if (opts.drawings) {
+    for (const d of opts.drawings) {
+      if (d.kind === 'arrow') {
+        const px1 = d.x1 * w;
+        const py1 = d.y1 * h;
+        const px2 = d.x2 * w;
+        const py2 = d.y2 * h;
+        const dx = px2 - px1;
+        const dy = py2 - py1;
+        if (Math.hypot(dx, dy) < 4) continue;
+        const angle = Math.atan2(dy, dx);
+        const headLen = Math.max(9, w * 0.013);
+        ctx.save();
+        ctx.strokeStyle = d.color;
+        ctx.fillStyle = d.color;
+        ctx.lineWidth = Math.max(2.2, w * 0.003);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(px1, py1);
+        ctx.lineTo(px2 - Math.cos(angle) * headLen * 0.55, py2 - Math.sin(angle) * headLen * 0.55);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(px2, py2);
+        ctx.lineTo(px2 - headLen * Math.cos(angle - Math.PI / 6), py2 - headLen * Math.sin(angle - Math.PI / 6));
+        ctx.lineTo(px2 - headLen * Math.cos(angle + Math.PI / 6), py2 - headLen * Math.sin(angle + Math.PI / 6));
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      } else if (d.points.length >= 2) {
+        ctx.save();
+        ctx.strokeStyle = d.color;
+        ctx.lineWidth = Math.max(2.2, w * 0.003);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(d.points[0].x * w, d.points[0].y * h);
+        for (let i = 1; i < d.points.length; i++) {
+          ctx.lineTo(d.points[i].x * w, d.points[i].y * h);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // 5b. Dashed Ball Transfer Arc Preview (in Editor)
+  if (opts.transferPreview && opts.transferPreview.kind !== 'none') {
+    const tp = opts.transferPreview;
+    const x1 = tp.fromX * w;
+    const y1 = tp.fromY * h;
+    const x2 = tp.toX * w;
+    const y2 = tp.toY * h;
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    if (dist > 6) {
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2 - Math.min(48, dist * 0.24);
+      ctx.save();
+      ctx.strokeStyle = tp.kind === 'kick' ? '#62A9F1' : '#FACC15';
+      ctx.lineWidth = Math.max(2, w * 0.0026);
+      ctx.setLineDash([Math.max(5, w * 0.006), Math.max(4, w * 0.005)]);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.quadraticCurveTo(mx, my, x2, y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Small arrow head pointing into receiver
+      const angle = Math.atan2(y2 - my, x2 - mx);
+      const headLen = Math.max(8, w * 0.011);
+      ctx.fillStyle = tp.kind === 'kick' ? '#62A9F1' : '#FACC15';
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+      ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // 6. Player Jersey Tokens
+  const tokenR = Math.max(7, Math.min(20, w * 0.0145));
+  for (const p of opts.players) {
+    const cx = p.x * w;
+    const cy = p.y * h;
+    const isCarrier = opts.ball.carrierId === p.id;
+    const isHighlight = opts.highlightPlayerId === p.id;
+    const isPendingLink = opts.pendingLinkFromId === p.id;
+
+    if (isPendingLink) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, tokenR * 1.52, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.34)';
+      ctx.fill();
+      ctx.lineWidth = Math.max(2.2, tokenR * 0.22);
+      ctx.strokeStyle = COLORS.GOLD;
+      ctx.stroke();
+      ctx.restore();
+    } else if (isCarrier) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, tokenR * 1.44, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.26)';
+      ctx.fill();
+      ctx.lineWidth = Math.max(2, tokenR * 0.18);
+      ctx.strokeStyle = COLORS.GOLD;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (isHighlight) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, tokenR * 1.32, 0, Math.PI * 2);
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = Math.max(2.2, tokenR * 0.2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy + tokenR * 0.12, tokenR, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(6, 18, 41, 0.42)';
+    ctx.fill();
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, tokenR, 0, Math.PI * 2);
+    ctx.fillStyle = p.team === 'home' ? COLORS.HOME_JERSEY : COLORS.AWAY_JERSEY;
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.4, tokenR * 0.12);
+    ctx.strokeStyle = p.team === 'home' ? COLORS.BLACK_DEEP : '#7F1D1D';
+    ctx.stroke();
+
+    ctx.fillStyle = p.team === 'home' ? COLORS.HOME_NUMBER : COLORS.AWAY_NUMBER;
+    ctx.font = `700 ${Math.round(tokenR * 0.96)}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(p.jersey), cx, cy + 0.5);
+  }
+
+  // 7. Rugby Ball with Airborne Shadow & Height
+  const bx = opts.ball.x * w;
+  const by = opts.ball.y * h;
+  const ballZ = Math.max(0, opts.ball.z);
+
+  if (ballZ > 0.02) {
+    ctx.save();
+    ctx.translate(bx, by + tokenR * 0.2);
+    ctx.rotate(-0.35);
+    ctx.scale(1, 0.6);
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(4, tokenR * 0.56 * (1 - ballZ * 0.25)), 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(6, 18, 41, 0.38)';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  const liftPx = ballZ * tokenR * 1.9;
+  const scaleBoost = 1 + ballZ * 0.42;
+  const rx = Math.max(6, tokenR * 0.62) * scaleBoost;
+  const ry = rx * 0.62;
+
+  ctx.save();
+  ctx.translate(bx, by - liftPx);
+  ctx.rotate(-0.42);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fill();
+  ctx.lineWidth = Math.max(1.6, rx * 0.2);
+  ctx.strokeStyle = COLORS.BLACK_DEEP;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(-rx * 0.45, 0);
+  ctx.lineTo(rx * 0.45, 0);
+  ctx.lineWidth = Math.max(1, rx * 0.11);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.restore();
+
+  // Optional Video Export Header / Footer Bars
+  if (topOffset > 0 && opts.bannerTitle) {
+    ctx.fillStyle = COLORS.BLACK_CARD;
+    ctx.fillRect(0, 0, fullW, topOffset);
+    ctx.fillStyle = COLORS.BLACK_BORDER;
+    ctx.fillRect(0, topOffset - 1, fullW, 1);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `700 ${Math.round(topOffset * 0.42)}px "Plus Jakarta Sans", system-ui, sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(opts.bannerTitle, 24, topOffset / 2);
+
+    ctx.fillStyle = COLORS.LOGO_BLUE;
+    ctx.font = `600 ${Math.round(topOffset * 0.28)}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'right';
+    ctx.fillText('PITCH TACTICS', fullW - 24, topOffset / 2);
+  }
+
+  if (bottomOffset > 0 && opts.bannerSubtitle) {
+    const by0 = fullH - bottomOffset;
+    ctx.fillStyle = COLORS.BLACK_CARD;
+    ctx.fillRect(0, by0, fullW, bottomOffset);
+    ctx.fillStyle = COLORS.BLACK_BORDER;
+    ctx.fillRect(0, by0, fullW, 1);
+
+    ctx.fillStyle = '#E4E4E7';
+    ctx.font = `600 ${Math.round(bottomOffset * 0.34)}px "DM Sans", system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(opts.bannerSubtitle, fullW / 2, by0 + bottomOffset / 2);
+  }
+}

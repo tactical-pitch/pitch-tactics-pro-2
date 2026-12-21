@@ -1,0 +1,10 @@
+{
+  "name": "Pitch Tactics Pro 2.0",
+  "description": "Real-time rugby tactical board and mobile landscape remote controller for coaches and players.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
