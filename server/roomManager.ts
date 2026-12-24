@@ -610,6 +610,7 @@ export class RoomManager {
             durationSec: clamp(dist / 0.45, 0.22, 0.7),
             peakZ: 0.2,
             throwerId: player.id,
+            targetId: null,
           };
           this.emitSound(room, 'pass');
           this.broadcastState(room);
@@ -690,8 +691,8 @@ export class RoomManager {
 
       const forwardDelta = (mate.x - player.x) * attackDir;
       const dist = Math.hypot(mate.x - player.x, mate.y - player.y);
-      // Favor flat/slightly behind rugby passes; penalize forward teammates slightly
-      const forwardPenalty = forwardDelta > 0.025 ? forwardDelta * 2.5 : 0;
+      // Strictly favor flat/slightly behind rugby passes; heavily penalize forward teammates (e.g. scrum pack)
+      const forwardPenalty = forwardDelta > 0.015 ? forwardDelta * 12 : 0;
       const score = dist + forwardPenalty;
       if (score < bestScore) {
         bestScore = score;
@@ -709,7 +710,7 @@ export class RoomManager {
     const dist = Math.hypot(toX - player.x, toY - player.y);
     room.ball.carrierId = null;
     room.throwerBlockId = player.id;
-    room.throwerBlockTicks = 12;
+    room.throwerBlockTicks = 15;
     room.ball.flight = {
       kind: 'pass',
       fromX: room.ball.x,
@@ -720,6 +721,7 @@ export class RoomManager {
       durationSec: clamp(dist / 0.44, 0.24, 0.72),
       peakZ: 0.22,
       throwerId: player.id,
+      targetId: bestTarget?.id ?? null,
     };
     this.emitSound(room, 'pass');
     this.broadcastState(room);
@@ -769,6 +771,7 @@ export class RoomManager {
       durationSec: 1.15,
       peakZ: 1.0,
       throwerId: player.id,
+      targetId: null,
     };
     this.emitSound(room, 'kick');
     this.broadcastState(room);
@@ -1212,14 +1215,17 @@ export class RoomManager {
           room.ball.y = fl.fromY + (fl.toY - fl.fromY) * t;
           room.ball.z = 4 * fl.peakZ * t * (1 - t);
 
-          // Mid-flight catch when low enough
-          if (room.ball.z <= 0.35) {
+          // Mid-flight catch when low enough (skip immediate launch window so adjacent pack players don't steal passes/kicks)
+          const canCheckCatch =
+            fl.kind === 'kick' ? t >= 0.25 && room.ball.z <= 0.35 : t >= 0.2 && room.ball.z <= 0.35;
+          if (canCheckCatch) {
             const catcher = this.findNearestPlayerInRange(
               room,
               room.ball.x,
               room.ball.y,
               PICKUP_RADIUS,
-              t < 0.45 ? fl.throwerId : null,
+              t < 0.55 ? fl.throwerId : null,
+              fl.kind === 'pass' && fl.targetId && t < 0.75 ? fl.targetId : undefined,
             );
             if (catcher) {
               room.ball.carrierId = catcher.id;
@@ -1308,11 +1314,13 @@ export class RoomManager {
     by: number,
     radius: number,
     excludePlayerId: string | null,
+    onlyPlayerId?: string,
   ): PitchPlayer | null {
     let closest: PitchPlayer | null = null;
     let minDist = radius;
     for (const p of room.players) {
       if (p.id === excludePlayerId) continue;
+      if (onlyPlayerId && p.id !== onlyPlayerId) continue;
       const dist = Math.hypot(p.x - bx, p.y - by);
       if (dist <= minDist) {
         minDist = dist;

@@ -558,7 +558,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (interactionMode === 'none') return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported for this event source
+    }
     const { x, y } = getNormalizedCoords(e);
 
     if (interactionMode === 'tap_ball') {

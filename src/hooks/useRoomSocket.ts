@@ -83,7 +83,10 @@ export function useRoomSocket(options?: {
         return;
       }
       setConnected(true);
-      if (lastAttachMsgRef.current && queueRef.current.length === 0) {
+      const hasQueuedAttach = queueRef.current.some(
+        (m) => m.type === 'host:create_or_attach' || m.type === 'member:join',
+      );
+      if (lastAttachMsgRef.current && !hasQueuedAttach) {
         ws.send(JSON.stringify(lastAttachMsgRef.current));
       }
       flushQueue(ws);

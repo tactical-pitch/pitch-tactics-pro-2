@@ -83,12 +83,10 @@ export const JoinModal: React.FC<JoinModalProps> = ({
         if (cancelled) return;
         setRoomSummary(data);
         setLookupError(null);
-        if (!data.twoTeams && team === 'away') {
-          setTeam('home');
+        if (!data.twoTeams) {
+          setTeam((prev) => (prev === 'away' ? 'home' : prev));
         }
-        if (jersey !== null && jersey > data.playersPerTeam) {
-          setJersey(1);
-        }
+        setJersey((prev) => (prev !== null && prev > data.playersPerTeam ? 1 : prev));
       })
       .catch(() => {
         if (!cancelled) {
@@ -100,7 +98,7 @@ export const JoinModal: React.FC<JoinModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [pin, team, jersey]);
+  }, [pin]);
 
   const twoTeams = roomSummary ? roomSummary.twoTeams : true;
   const maxPlayers = roomSummary ? roomSummary.playersPerTeam : 15;

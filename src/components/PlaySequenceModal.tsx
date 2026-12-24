@@ -272,7 +272,11 @@ export const PlaySequenceModal: React.FC<PlaySequenceModalProps> = ({
     const curr = steps[activeStepIdx];
 
     if (tool === 'arrow') {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unsupported
+      }
       arrowDraftRef.current = { x1: x, y1: y, x2: x, y2: y };
       return;
     }
@@ -336,7 +340,11 @@ export const PlaySequenceModal: React.FC<PlaySequenceModalProps> = ({
     }
 
     // Drag tool
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported
+    }
     if (hitPlayer) {
       dragRef.current = { kind: 'player', id: hitPlayer.id };
     } else if (Math.hypot(curr.ball.x - x, curr.ball.y - y) < 0.05) {

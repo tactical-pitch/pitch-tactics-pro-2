@@ -71,11 +71,15 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
   // Virtual Analog Thumbstick State
   const stickZoneRef = useRef<HTMLDivElement | null>(null);
   const stickPointerIdRef = useRef<number | null>(null);
+  const [isDraggingStick, setIsDraggingStick] = useState(false);
   const [stickOffset, setStickOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const aimVecRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
   const lastRunDirRef = useRef<{ vx: number; vy: number; at: number }>({ vx: 0, vy: 0, at: 0 });
   const [aimAngleDeg, setAimAngleDeg] = useState<number | null>(null);
   const lastMoveSentRef = useRef<number>(0);
+  const lastActionTriggerRef = useRef<number>(0);
+  const [controlNotice, setControlNotice] = useState<string | null>(null);
+  const controlNoticeTimerRef = useRef<number | null>(null);
 
   // WebRTC Voice Manager
   const voiceRef = useRef<SquadVoiceManager | null>(null);
@@ -92,6 +96,13 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
   );
 
   const hasBall = Boolean(selfPlayer && roomState.ball.carrierId === selfPlayer.id);
+  const canGrabLooseBall = Boolean(
+    selfPlayer &&
+      !roomState.ball.carrierId &&
+      !roomState.ball.flight &&
+      Math.hypot(roomState.ball.x - selfPlayer.x, roomState.ball.y - selfPlayer.y) <= 0.048,
+  );
+  const canPlayBall = hasBall || canGrabLooseBall;
   const isPaused = roomState.mode === 'PAUSED';
   const isReplay = roomState.mode === 'REPLAY';
   const isMicLocked = role === 'player' && (roomState.muteAll || isPaused);
@@ -99,6 +110,25 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
     () => roomState.members.filter((m) => m.clientId !== selfClientId && m.micOn),
     [roomState.members, selfClientId],
   );
+
+  const flashControlNotice = useCallback((message: string) => {
+    setControlNotice(message);
+    if (controlNoticeTimerRef.current !== null) {
+      window.clearTimeout(controlNoticeTimerRef.current);
+    }
+    controlNoticeTimerRef.current = window.setTimeout(() => {
+      setControlNotice(null);
+      controlNoticeTimerRef.current = null;
+    }, 2000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (controlNoticeTimerRef.current !== null) {
+        window.clearTimeout(controlNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (compactFrame) {
@@ -210,10 +240,8 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === 'INPUT' ||
-        document.activeElement?.tagName === 'SELECT'
-      ) {
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
         return;
       }
       if (
@@ -221,6 +249,10 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
           e.code,
         )
       ) {
+        if (e.code.startsWith('Arrow')) {
+          e.preventDefault();
+        }
+        if (isPaused || isReplay || !selfPlayer) return;
         keys.add(e.code);
         updateFromKeys();
       }
@@ -232,13 +264,31 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
       }
     };
 
+    const onResetKeys = () => {
+      if (keys.size > 0) {
+        keys.clear();
+        if (stickPointerIdRef.current === null) {
+          emitMove(0, 0, true);
+          setStickOffset({ x: 0, y: 0 });
+        }
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') onResetKeys();
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onResetKeys);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onResetKeys);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [emitMove]);
+  }, [emitMove, isPaused, isReplay, selfPlayer]);
 
   const handleStickPointer = (e: React.PointerEvent<HTMLDivElement>) => {
     const zone = stickZoneRef.current;
@@ -260,7 +310,7 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
 
     const normMag = maxRadius > 0 ? clampedDist / maxRadius : 0;
     if (normMag < 0.08) {
-      emitMove(0, 0);
+      emitMove(0, 0, true);
     } else {
       emitMove(Math.cos(angle) * normMag, Math.sin(angle) * normMag);
     }
@@ -268,9 +318,26 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
 
   const handleStickDown = (e: React.PointerEvent<HTMLDivElement>) => {
     unlockAudio();
+    if (!selfPlayer) {
+      flashControlNotice('Select a jersey above to move.');
+      return;
+    }
+    if (isPaused) {
+      flashControlNotice('Play paused by Coach.');
+      return;
+    }
+    if (isReplay) {
+      flashControlNotice(role === 'coach' ? 'Exit Replay to control players.' : 'Replay in progress.');
+      return;
+    }
     if (stickPointerIdRef.current !== null) return;
     stickPointerIdRef.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsDraggingStick(true);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported by browser/WebView
+    }
     handleStickPointer(e);
   };
 
@@ -282,6 +349,7 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
   const handleStickUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (stickPointerIdRef.current !== e.pointerId) return;
     stickPointerIdRef.current = null;
+    setIsDraggingStick(false);
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -289,6 +357,44 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
     }
     setStickOffset({ x: 0, y: 0 });
     emitMove(0, 0, true);
+  };
+
+  const triggerBallAction = (kind: 'kick' | 'pass_left' | 'pass_right') => {
+    const now = performance.now();
+    if (now - lastActionTriggerRef.current < 120) return;
+    lastActionTriggerRef.current = now;
+    unlockAudio();
+    if (!selfPlayer) {
+      flashControlNotice('Select a jersey above to play.');
+      return;
+    }
+    if (isPaused) {
+      flashControlNotice('Play paused by Coach.');
+      return;
+    }
+    if (isReplay) {
+      flashControlNotice(role === 'coach' ? 'Exit Replay to control players.' : 'Replay in progress.');
+      return;
+    }
+    if (!canPlayBall) {
+      flashControlNotice(
+        roomState.ball.carrierId
+          ? `Ball held by #${roomState.ball.carrierId.split('-')[1]}`
+          : 'Run closer to the ball to pick it up',
+      );
+      return;
+    }
+    if (kind === 'kick') {
+      const activeMag = Math.hypot(aimVecRef.current.vx, aimVecRef.current.vy);
+      const useRecent = activeMag < 0.12 && now - lastRunDirRef.current.at < 750;
+      const aimX = useRecent ? lastRunDirRef.current.vx : aimVecRef.current.vx;
+      const aimY = useRecent ? lastRunDirRef.current.vy : aimVecRef.current.vy;
+      send({ type: 'player:kick', aimX, aimY });
+    } else if (kind === 'pass_left') {
+      send({ type: 'player:pass', direction: 'left' });
+    } else {
+      send({ type: 'player:pass', direction: 'right' });
+    }
   };
 
   const toggleMic = async () => {
@@ -371,6 +477,7 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
     const resetStick = () => {
       if (stickPointerIdRef.current !== null) {
         stickPointerIdRef.current = null;
+        setIsDraggingStick(false);
         setStickOffset({ x: 0, y: 0 });
         emitMove(0, 0, true);
       }
@@ -628,6 +735,27 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
         </div>
       )}
 
+      {isReplay && (
+        <div className="bg-[#EBF4FE] border-b border-[#62A9F1] px-3 py-1 flex items-center justify-center gap-2 text-xs font-bold text-[#1558B0] shrink-0">
+          <span>REPLAY MODE — Controls locked</span>
+          {role === 'coach' && (
+            <button
+              type="button"
+              onClick={() => send({ type: 'coach:replay_exit' })}
+              className="h-6 px-2.5 rounded-md bg-[#62A9F1] hover:bg-[#4B97E8] text-[#0D0D0D] text-[11px] font-bold cursor-pointer"
+            >
+              Exit Replay
+            </button>
+          )}
+        </div>
+      )}
+
+      {controlNotice && !isPaused && !isReplay && (
+        <div className="bg-[#F1F5F9] border-b border-[#CBD5E1] px-3 py-1 text-center text-[11px] font-semibold text-[#0F172A] shrink-0">
+          {controlNotice}
+        </div>
+      )}
+
       {micError && (
         <div className="bg-[#FEF2F2] border-b border-[#FECACA] px-3 py-1 text-center text-[11px] font-medium text-[#DC2626] shrink-0">
           {micError}
@@ -657,7 +785,21 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
               selfClientId={selfClientId}
               compactLabels
               interactionMode={ballTapMode ? 'tap_ball' : 'none'}
-              onTapPitch={(x, y) => send({ type: 'player:tap_pitch', x, y })}
+              onTapPitch={(x, y) => {
+                if (isPaused) {
+                  flashControlNotice('Play paused by Coach.');
+                  return;
+                }
+                if (isReplay) {
+                  flashControlNotice(role === 'coach' ? 'Exit Replay to move the ball.' : 'Replay in progress.');
+                  return;
+                }
+                if (role !== 'coach' && !hasBall) {
+                  flashControlNotice('Pick up the ball first to tap-pass.');
+                  return;
+                }
+                send({ type: 'player:tap_pitch', x, y });
+              }}
             />
           </div>
         </div>
@@ -687,7 +829,9 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
             <div className="pointer-events-none absolute h-px w-full bg-[#E2E8F0]" />
 
             <div
-              className={`pointer-events-none rounded-full bg-white border-2 border-[#62A9F1] shadow-[0_6px_16px_rgba(15,23,42,0.16)] flex items-center justify-center transition-transform duration-75 ${
+              className={`pointer-events-none rounded-full bg-white border-2 border-[#62A9F1] shadow-[0_6px_16px_rgba(15,23,42,0.16)] flex items-center justify-center ${
+                isDraggingStick ? '' : 'transition-transform duration-75'
+              } ${
                 landscapeSplit ? 'w-11 h-11 sm:w-12 sm:h-12' : 'w-14 h-14 sm:w-16 sm:h-16'
               }`}
               style={{
@@ -722,28 +866,44 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
                 selfClientId={selfClientId}
                 compactLabels
                 interactionMode={ballTapMode ? 'tap_ball' : 'none'}
-                onTapPitch={(x, y) => send({ type: 'player:tap_pitch', x, y })}
+                onTapPitch={(x, y) => {
+                  if (isPaused) {
+                    flashControlNotice('Play paused by Coach.');
+                    return;
+                  }
+                  if (isReplay) {
+                    flashControlNotice(role === 'coach' ? 'Exit Replay to move the ball.' : 'Replay in progress.');
+                    return;
+                  }
+                  if (role !== 'coach' && !hasBall) {
+                    flashControlNotice('Pick up the ball first to tap-pass.');
+                    return;
+                  }
+                  send({ type: 'player:tap_pitch', x, y });
+                }}
               />
             </div>
           </div>
         ) : (
-          <div className="hidden sm:flex flex-col items-center justify-center gap-2 text-center px-2">
+          <div className="flex flex-col items-center justify-center gap-1.5 sm:gap-2 text-center px-1 sm:px-2">
             <div
-              className={`w-14 h-9 rounded-full border-2 flex items-center justify-center transition-colors shadow-sm ${
-                hasBall
+              className={`w-12 h-8 sm:w-14 sm:h-9 rounded-full border-2 flex items-center justify-center transition-colors shadow-sm ${
+                canPlayBall
                   ? 'bg-[#FACC15] border-[#0F172A] text-[#0D0D0D]'
                   : 'bg-white border-[#CBD5E1] text-[#1A6FC4]'
               }`}
             >
-              <span className="font-mono-tabular text-[11px] font-bold">
-                {hasBall ? 'BALL' : 'OPEN'}
+              <span className="font-mono-tabular text-[10px] sm:text-[11px] font-bold">
+                {canPlayBall ? 'BALL' : 'OPEN'}
               </span>
             </div>
-            <span className="text-[11px] text-[#64748B] max-w-[148px]">
-              {hasBall
+            <span className="hidden sm:block text-[11px] text-[#64748B] max-w-[148px]">
+              {canPlayBall
                 ? 'Carrying ball — Pass L/R or Kick'
                 : selfPlayer
-                  ? 'Run within 3m of ball to pick up'
+                  ? roomState.ball.carrierId
+                    ? `With #${roomState.ball.carrierId.split('-')[1]}`
+                    : 'Run within 3m of ball to pick up'
                   : 'Select a jersey above to play'}
             </span>
           </div>
@@ -761,22 +921,15 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
               <button
                 type="button"
                 disabled={isPaused || isReplay || !selfPlayer}
-                title="Kick in the direction you are running"
+                title={canPlayBall ? 'Kick in the direction you are running' : 'Pick up the ball to kick'}
                 onPointerDown={(e) => {
                   e.preventDefault();
-                  unlockAudio();
-                  const activeMag = Math.hypot(aimVecRef.current.vx, aimVecRef.current.vy);
-                  const useRecent =
-                    activeMag < 0.12 && performance.now() - lastRunDirRef.current.at < 750;
-                  const aimX = useRecent ? lastRunDirRef.current.vx : aimVecRef.current.vx;
-                  const aimY = useRecent ? lastRunDirRef.current.vy : aimVecRef.current.vy;
-                  send({
-                    type: 'player:kick',
-                    aimX,
-                    aimY,
-                  });
+                  triggerBallAction('kick');
                 }}
-                className={`relative ${actionBtnSizeClass} rounded-full bg-white active:scale-95 active:bg-[#62A9F1] active:text-[#0D0D0D] border-2 border-[#62A9F1] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 text-[#0F172A] shadow-[0_4px_12px_rgba(15,23,42,0.1)] touch-gamepad transition-transform cursor-pointer`}
+                onClick={() => triggerBallAction('kick')}
+                className={`relative ${actionBtnSizeClass} rounded-full active:scale-95 active:bg-[#62A9F1] active:text-[#0D0D0D] border-2 disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 text-[#0F172A] shadow-[0_4px_12px_rgba(15,23,42,0.1)] touch-gamepad transition-transform cursor-pointer ${
+                  canPlayBall ? 'bg-[#EBF4FE] border-[#1A6FC4]' : 'bg-white border-[#62A9F1]/60'
+                }`}
               >
                 {aimAngleDeg !== null ? (
                   <ArrowRight
@@ -813,12 +966,15 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
               <button
                 type="button"
                 disabled={isPaused || isReplay || !selfPlayer}
+                title={canPlayBall ? 'Pass left' : 'Pick up the ball to pass'}
                 onPointerDown={(e) => {
                   e.preventDefault();
-                  unlockAudio();
-                  send({ type: 'player:pass', direction: 'left' });
+                  triggerBallAction('pass_left');
                 }}
-                className={`${actionBtnSizeClass} rounded-full bg-white active:scale-95 active:bg-[#62A9F1] active:text-[#0D0D0D] border-2 border-[#0F172A] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 text-[#0F172A] shadow-[0_4px_12px_rgba(15,23,42,0.08)] touch-gamepad transition-transform cursor-pointer`}
+                onClick={() => triggerBallAction('pass_left')}
+                className={`${actionBtnSizeClass} rounded-full active:scale-95 active:bg-[#62A9F1] active:text-[#0D0D0D] border-2 disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 text-[#0F172A] shadow-[0_4px_12px_rgba(15,23,42,0.08)] touch-gamepad transition-transform cursor-pointer ${
+                  canPlayBall ? 'bg-[#FEFCE8] border-[#0F172A]' : 'bg-white border-[#CBD5E1]'
+                }`}
               >
                 <ArrowLeft className={landscapeSplit ? 'w-4 h-4' : 'w-5 h-5'} />
                 <span
@@ -836,12 +992,15 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
               <button
                 type="button"
                 disabled={isPaused || isReplay || !selfPlayer}
+                title={canPlayBall ? 'Pass right' : 'Pick up the ball to pass'}
                 onPointerDown={(e) => {
                   e.preventDefault();
-                  unlockAudio();
-                  send({ type: 'player:pass', direction: 'right' });
+                  triggerBallAction('pass_right');
                 }}
-                className={`${actionBtnSizeClass} rounded-full bg-white active:scale-95 active:bg-[#62A9F1] active:text-[#0D0D0D] border-2 border-[#0F172A] disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 text-[#0F172A] shadow-[0_4px_12px_rgba(15,23,42,0.08)] touch-gamepad transition-transform cursor-pointer`}
+                onClick={() => triggerBallAction('pass_right')}
+                className={`${actionBtnSizeClass} rounded-full active:scale-95 active:bg-[#62A9F1] active:text-[#0D0D0D] border-2 disabled:opacity-40 flex flex-col items-center justify-center gap-0.5 text-[#0F172A] shadow-[0_4px_12px_rgba(15,23,42,0.08)] touch-gamepad transition-transform cursor-pointer ${
+                  canPlayBall ? 'bg-[#FEFCE8] border-[#0F172A]' : 'bg-white border-[#CBD5E1]'
+                }`}
               >
                 <ArrowRight className={landscapeSplit ? 'w-4 h-4' : 'w-5 h-5'} />
                 <span

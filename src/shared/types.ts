@@ -103,6 +103,7 @@ export interface BallState {
     durationSec: number;
     peakZ: number;
     throwerId: string | null;
+    targetId?: string | null;
   } | null;
 }
 
