@@ -23,7 +23,22 @@ import { renderRugbyPitchFrame } from '../lib/pitchRenderer';
 import { loadLocalCustomPlays, saveLocalCustomPlays } from '../lib/playStorage';
 import { exportPlayToVideo } from '../lib/videoExporter';
 import { generateFormationPositions, LINEOUT_NUMBERS } from '../shared/formations';
-import { applyManualPhaseInstructions } from '../shared/phaseInstructionParser';
+import {
+  applyManualPhaseInstructions,
+  type ParsedClauseFeedback,
+} from '../shared/phaseInstructionParser';
+import {
+  applyVoiceEditCommand,
+  compileVoicePlayToSteps,
+  parseRugbyVoicePlay,
+  type VoiceParsedPlay,
+} from '../shared/rugbyVoiceParser';
+import {
+  buildDronePlayTimeline,
+  evaluateDroneTimelineAtTime,
+  type DroneDefenceMode,
+} from '../shared/playEngine';
+import type { RuckTempoMode } from '../shared/rugbyPhysics';
 import {
   clampPitchX,
   clampPitchY,
@@ -50,6 +65,7 @@ import type {
 import { MiniPlayPreview } from './MiniPlayPreview';
 import { PlayConfirmDialog } from './PlayConfirmDialog';
 import { PlaySequenceModal } from './PlaySequenceModal';
+import { VoiceActionChips } from './VoiceActionChips';
 
 interface PlayDesignerModalProps {
   initialPlay?: TacticalPlay | null;
@@ -152,6 +168,8 @@ interface PhaseDraft {
   steps: PlayStep[];
   lastSummary?: string;
   lastWarning?: string | null;
+  lastClauses?: ParsedClauseFeedback[];
+  lastVoiceCorrections?: string[];
 }
 
 function createEmptyPhase(index: number): PhaseDraft {
@@ -163,6 +181,8 @@ function createEmptyPhase(index: number): PhaseDraft {
     steps: [],
     lastSummary: '',
     lastWarning: null,
+    lastClauses: [],
+    lastVoiceCorrections: [],
   };
 }
 
@@ -372,6 +392,11 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [playTime, setPlayTime] = useState(0);
+  const [droneDefence, setDroneDefence] = useState<DroneDefenceMode>('drift');
+  const [ruckTempo, setRuckTempo] = useState<RuckTempoMode>('normal');
+  const [showTrails, setShowTrails] = useState(true);
+  const [phaseFilter, setPhaseFilter] = useState<'all' | number>('all');
+  const [spotlightJersey, setSpotlightJersey] = useState<number | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -384,6 +409,9 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const [voiceSeconds, setVoiceSeconds] = useState(0);
   const [autoBuildAfterVoice, setAutoBuildAfterVoice] = useState(false);
   const [voiceAppendMode, setVoiceAppendMode] = useState(false);
+  const [voiceParsedPlay, setVoiceParsedPlay] = useState<VoiceParsedPlay | null>(null);
+  const [voiceHistory, setVoiceHistory] = useState<VoiceParsedPlay[]>([]);
+  const [voiceEditFeedback, setVoiceEditFeedback] = useState<string | null>(null);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const designCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -401,6 +429,15 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const phasesRef = useRef<PhaseDraft[]>(phases);
   const autoBuildRef = useRef<boolean>(autoBuildAfterVoice);
   const voiceAppendRef = useRef<boolean>(voiceAppendMode);
+  const voiceParsedRef = useRef<VoiceParsedPlay | null>(voiceParsedPlay);
+  const voiceHistoryRef = useRef<VoiceParsedPlay[]>(voiceHistory);
+
+  useEffect(() => {
+    voiceParsedRef.current = voiceParsedPlay;
+  }, [voiceParsedPlay]);
+  useEffect(() => {
+    voiceHistoryRef.current = voiceHistory;
+  }, [voiceHistory]);
 
   useEffect(() => {
     phasesRef.current = phases;
@@ -453,7 +490,23 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     return out;
   }, [startingStep, phases]);
 
-  const totalDuration = useMemo(() => getTotalPlayDuration(flatSteps), [flatSteps]);
+  const droneTimeline = useMemo(() => {
+    if (!voiceParsedPlay || voiceParsedPlay.phases.length === 0) return null;
+    return buildDronePlayTimeline(voiceParsedPlay, startingStep, {
+      ruckTempo,
+      defenceMode: droneDefence,
+    });
+  }, [voiceParsedPlay, startingStep, ruckTempo, droneDefence]);
+
+  const activePhaseWindow = useMemo(() => {
+    if (!droneTimeline || phaseFilter === 'all') return null;
+    return droneTimeline.phases.find((ph) => ph.phaseNumber === phaseFilter) ?? null;
+  }, [droneTimeline, phaseFilter]);
+
+  const totalDuration = useMemo(() => {
+    if (droneTimeline) return droneTimeline.totalDurationSec;
+    return getTotalPlayDuration(flatSteps);
+  }, [droneTimeline, flatSteps]);
 
   const currentPlay: TacticalPlay = useMemo(() => {
     const now = new Date().toISOString();
@@ -518,20 +571,23 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     });
   }, [view, setupPreviewStep]);
 
-  // Playback loop
+  // Playback loop (respects selected phase window when filtering P1/P2/P3)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
     let lastMs = performance.now();
+    const minT = activePhaseWindow ? activePhaseWindow.startSec : 0;
+    const maxT = activePhaseWindow ? activePhaseWindow.endSec : totalDuration;
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - lastMs) / 1000);
       lastMs = now;
       setPlayTime((prev) => {
-        const next = prev + dt * speed;
-        if (next >= totalDuration) {
+        const base = prev < minT ? minT : prev;
+        const next = base + dt * speed;
+        if (next >= maxT) {
           setIsPlaying(false);
-          return totalDuration;
+          return maxT;
         }
         return next;
       });
@@ -539,9 +595,36 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, speed, totalDuration]);
+  }, [isPlaying, speed, totalDuration, activePhaseWindow]);
+
+  const droneFrame = useMemo(() => {
+    if (!droneTimeline) return null;
+    return evaluateDroneTimelineAtTime(droneTimeline, playTime, {
+      showTrails,
+      defenceMode: droneDefence,
+      spotlightJersey,
+    });
+  }, [droneTimeline, playTime, showTrails, droneDefence, spotlightJersey]);
 
   const evaluatedFrame = useMemo(() => {
+    if (droneFrame) {
+      return {
+        stepIndex: Math.max(0, droneFrame.phaseNumber - 1),
+        prevStepIndex: Math.max(0, droneFrame.phaseNumber - 2),
+        localProgress: 1,
+        players: droneFrame.players,
+        ball: {
+          x: droneFrame.ball.x,
+          y: droneFrame.ball.y,
+          z: droneFrame.ball.z,
+          carrierId: droneFrame.ball.carrierId,
+        },
+        activeTransfer: null,
+        label: droneFrame.label,
+        drawings: flatSteps[activeFlatStepIdx]?.drawings ?? [],
+        totalDurationSec: droneFrame.totalDurationSec,
+      };
+    }
     if (isPlaying || playTime > 0) {
       return evaluatePlayAtTime(flatSteps, playTime);
     }
@@ -558,7 +641,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       drawings: s.drawings,
       totalDurationSec: totalDuration,
     };
-  }, [isPlaying, playTime, flatSteps, activeFlatStepIdx, totalDuration]);
+  }, [droneFrame, isPlaying, playTime, flatSteps, activeFlatStepIdx, totalDuration]);
 
   // Draw Design Canvas
   useEffect(() => {
@@ -605,6 +688,22 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       }
     }
 
+    const playerMeta = droneFrame
+      ? Object.fromEntries(
+          droneFrame.players.map((p) => [
+            p.id,
+            {
+              headingRad: p.headingRad,
+              isSpotlight: p.isSpotlight,
+              isDimmed: p.isDimmed,
+              isDecoy: p.isDecoy,
+              isHesitating: p.isHesitating,
+              trail: p.trail,
+            },
+          ]),
+        )
+      : undefined;
+
     renderRugbyPitchFrame(ctx, {
       width: targetW,
       height: targetH,
@@ -612,9 +711,18 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       ball: evaluatedFrame.ball,
       drawings: evaluatedFrame.drawings,
       pendingLinkFromId: pendingFromId,
-      transferPreview,
+      transferPreview: droneFrame ? null : transferPreview,
+      playerMeta,
+      defenders: droneFrame?.defenders,
+      spotlightCurve: droneFrame?.spotlightCurve,
+      activeRuck: droneFrame?.activeRuck
+        ? { x: droneFrame.activeRuck.x, y: droneFrame.activeRuck.y }
+        : null,
+      ballShadowOffset: droneFrame
+        ? { x: droneFrame.ball.shadowOffsetX, y: droneFrame.ball.shadowOffsetY }
+        : undefined,
     });
-  }, [view, evaluatedFrame, isPlaying, activeFlatStepIdx, flatSteps, pendingFromId]);
+  }, [view, evaluatedFrame, droneFrame, isPlaying, activeFlatStepIdx, flatSteps, pendingFromId]);
 
   const handleSelectLineoutSize = (sz: LineoutSize) => {
     setLineoutSize(sz);
@@ -811,6 +919,8 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               steps: result.steps,
               lastSummary: result.summary,
               lastWarning: result.warning,
+              lastClauses: result.clauses,
+              lastVoiceCorrections: result.voiceCorrections,
             }
           : ph,
       ),
@@ -925,8 +1035,48 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
         const hasNewSpeech = captured.length > 0 && captured !== baseTranscriptRef.current.trim();
 
         if (!hadSpeechErrorRef.current && captured) {
+          // Live voice edit detection when structured chips already exist
+          const existingParsed = voiceParsedRef.current;
+          if (existingParsed) {
+            const spokenOnly = captured
+              .replace(baseTranscriptRef.current, '')
+              .trim() || captured;
+            const editRes = applyVoiceEditCommand(
+              existingParsed,
+              spokenOnly,
+              voiceHistoryRef.current,
+            );
+            if (editRes?.applied) {
+              if (editRes.isUndo) {
+                setVoiceHistory((h) => h.slice(0, -1));
+              } else {
+                setVoiceHistory((h) => [...h.slice(-9), existingParsed]);
+              }
+              setVoiceParsedPlay(editRes.play);
+              setVoiceEditFeedback(editRes.summary);
+              setPhases((prev) =>
+                prev.map((ph, idx) =>
+                  idx === targetIdx
+                    ? { ...ph, description: originalTranscriptRef.current }
+                    : ph,
+                ),
+              );
+              notify(editRes.summary);
+              return;
+            }
+          }
+
+          const nextParsed = parseRugbyVoicePlay(captured);
+          if (existingParsed) setVoiceHistory((h) => [...h.slice(-9), existingParsed]);
+          setVoiceParsedPlay(nextParsed);
+          setVoiceEditFeedback(null);
+
           if (hasNewSpeech) {
-            notify(`Phase ${targetIdx + 1} voice note ready`);
+            notify(
+              `Parsed ${nextParsed.phases.length} phase${
+                nextParsed.phases.length === 1 ? '' : 's'
+              } into chips`,
+            );
           }
           if (autoBuildRef.current && (hasNewSpeech || manualStopRef.current)) {
             handleSaveManualPhase(captured, targetIdx);
@@ -966,6 +1116,68 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       teardownVoiceResources();
       setIsRecordingVoice(false);
     }
+  };
+
+  const handleApplyVoiceChipsToPitch = (parsedToCompile?: VoiceParsedPlay) => {
+    const activeParsed = parsedToCompile ?? voiceParsedPlay;
+    if (!activeParsed || activeParsed.phases.length === 0) {
+      const raw = phasesRef.current[activePhaseIdx]?.description ?? '';
+      if (!raw.trim()) return;
+      const fresh = parseRugbyVoicePlay(raw);
+      setVoiceParsedPlay(fresh);
+      if (fresh.phases.length === 0) {
+        notify('Could not parse phases from transcript yet.');
+        return;
+      }
+      handleApplyVoiceChipsToPitch(fresh);
+      return;
+    }
+
+    const compiled = compileVoicePlayToSteps(activeParsed, startingStep);
+    if (compiled.length === 0) return;
+
+    setIsPlaying(false);
+    setPlayTime(0);
+
+    // Group compiled steps cleanly into the current phase (inheriting prior ruck coordinates, zero pitch reset)
+    setPhases((prev) =>
+      prev.map((ph, idx) =>
+        idx === activePhaseIdx
+          ? {
+              ...ph,
+              steps: compiled,
+              lastSummary: `Applied ${activeParsed.phases.length} voice phase${
+                activeParsed.phases.length === 1 ? '' : 's'
+              } (${compiled.length} animated beats, backline advancing forward).`,
+              lastWarning:
+                activeParsed.warnings.length > 0 ? activeParsed.warnings.join(' · ') : null,
+            }
+          : ph,
+      ),
+    );
+    const firstBeatFlatIdx = getFlatStartIdxForPhase(activePhaseIdx);
+    setActiveFlatStepIdx(firstBeatFlatIdx + compiled.length - 1);
+    notify(`Loaded ${compiled.length} animated beats from voice chips`);
+  };
+
+  const handleRunVoiceEdit = (command: string): boolean => {
+    if (!voiceParsedPlay) return false;
+    const res = applyVoiceEditCommand(voiceParsedPlay, command, voiceHistory);
+    if (!res?.applied) {
+      setVoiceEditFeedback(
+        'Try: "change 12 to 13", "change the dummy to a screen pass", "set backline deeper", "move the ruck wider", "make defenders rush", "add a tip-on to 5", or "undo last step".',
+      );
+      return false;
+    }
+    if (res.isUndo) {
+      setVoiceHistory((h) => h.slice(0, -1));
+    } else {
+      setVoiceHistory((h) => [...h.slice(-9), voiceParsedPlay]);
+    }
+    setVoiceParsedPlay(res.play);
+    setVoiceEditFeedback(res.summary);
+    notify(res.summary);
+    return true;
   };
 
   const handleCancelVoiceRecording = () => {
@@ -1785,8 +1997,21 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={flatSteps.length <= 1}
-                  onClick={handleTogglePlay}
+                  disabled={!droneTimeline && flatSteps.length <= 1}
+                  onClick={() => {
+                    if (isPlaying) {
+                      setIsPlaying(false);
+                      return;
+                    }
+                    if (activePhaseWindow) {
+                      if (playTime < activePhaseWindow.startSec || playTime >= activePhaseWindow.endSec - 0.05) {
+                        setPlayTime(activePhaseWindow.startSec);
+                      }
+                      setIsPlaying(true);
+                    } else {
+                      handleTogglePlay();
+                    }
+                  }}
                   className="h-9 px-3.5 rounded-lg bg-[#62A9F1] hover:bg-[#4B97E8] disabled:opacity-45 text-[#0D0D0D] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                 >
                   {isPlaying ? (
@@ -1797,17 +2022,17 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   ) : (
                     <>
                       <Play className="w-3.5 h-3.5 fill-current" />
-                      {playTime >= totalDuration - 0.05 && flatSteps.length > 1 ? 'Replay' : 'Play'}
+                      {playTime >= totalDuration - 0.05 && (droneTimeline || flatSteps.length > 1) ? 'Replay' : 'Play'}
                     </>
                   )}
                 </button>
                 <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#F1F5F9] border border-[#E2E8F0]">
-                  {[0.5, 1].map((spd) => (
+                  {[0.5, 0.75, 1, 1.5].map((spd) => (
                     <button
                       key={spd}
                       type="button"
                       onClick={() => setSpeed(spd)}
-                      className={`h-7 px-2 rounded-md font-mono-tabular text-[11px] font-semibold cursor-pointer ${
+                      className={`h-7 px-1.5 rounded-md font-mono-tabular text-[10.5px] font-semibold cursor-pointer ${
                         speed === spd
                           ? 'bg-white text-[#1558B0] shadow-xs'
                           : 'text-[#64748B] hover:text-[#0F172A]'
@@ -1826,13 +2051,15 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 max={Math.max(0.1, totalDuration)}
                 step={0.05}
                 value={Math.min(totalDuration, playTime)}
-                disabled={flatSteps.length <= 1}
+                disabled={!droneTimeline && flatSteps.length <= 1}
                 onChange={(e) => {
                   setIsPlaying(false);
                   const t = Number(e.target.value);
                   setPlayTime(t);
-                  const ev = evaluatePlayAtTime(flatSteps, t);
-                  setActiveFlatStepIdx(ev.stepIndex);
+                  if (!droneTimeline) {
+                    const ev = evaluatePlayAtTime(flatSteps, t);
+                    setActiveFlatStepIdx(ev.stepIndex);
+                  }
                 }}
                 className="flex-1 min-w-[100px] accent-[#1A6FC4]"
               />
@@ -1918,6 +2145,141 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Drone-Cam Live Physics Controls (Phase Filter, Defence, Ruck Tempo, Trails, Player Mode) */}
+            {droneTimeline && (
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-2.5 py-1.5 shrink-0 text-[10.5px]">
+                {/* Phase Filter */}
+                <div className="flex items-center gap-1">
+                  <span className="font-semibold text-[#64748B] mr-0.5">Phase</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPhaseFilter('all');
+                      setPlayTime(0);
+                    }}
+                    className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
+                      phaseFilter === 'all'
+                        ? 'bg-[#181818] text-white'
+                        : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {droneTimeline.phases.map((ph) => (
+                    <button
+                      key={ph.phaseNumber}
+                      type="button"
+                      onClick={() => {
+                        setPhaseFilter(ph.phaseNumber);
+                        setPlayTime(ph.startSec);
+                        setIsPlaying(false);
+                      }}
+                      className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
+                        phaseFilter === ph.phaseNumber
+                          ? 'bg-[#181818] text-white'
+                          : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                      }`}
+                    >
+                      P{ph.phaseNumber}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Defence Mode */}
+                <div className="flex items-center gap-1">
+                  <span className="font-semibold text-[#64748B] mr-0.5">Def</span>
+                  {(['off', 'hold', 'drift', 'rush'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setDroneDefence(mode)}
+                      className={`h-6 px-1.5 rounded capitalize font-semibold cursor-pointer ${
+                        droneDefence === mode
+                          ? 'bg-[#DC2626] text-white'
+                          : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                      }`}
+                    >
+                      {mode}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Ruck Tempo */}
+                <div className="flex items-center gap-1">
+                  <span className="font-semibold text-[#64748B] mr-0.5">Ruck</span>
+                  {(
+                    [
+                      { id: 'quick', label: '2.0s' },
+                      { id: 'normal', label: '3.0s' },
+                      { id: 'slow', label: '4.5s' },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setRuckTempo(t.id)}
+                      className={`h-6 px-1.5 rounded font-mono-tabular font-semibold cursor-pointer ${
+                        ruckTempo === t.id
+                          ? 'bg-[#1558B0] text-white'
+                          : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Trails & Player Mode */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowTrails((v) => !v)}
+                    className={`h-6 px-2 rounded font-semibold cursor-pointer border ${
+                      showTrails
+                        ? 'bg-[#EBF4FE] border-[#62A9F1] text-[#1558B0]'
+                        : 'bg-white border-[#CBD5E1] text-[#64748B]'
+                    }`}
+                  >
+                    Trails
+                  </button>
+                  <select
+                    aria-label="Player Mode spotlight jersey"
+                    value={spotlightJersey ?? ''}
+                    onChange={(e) =>
+                      setSpotlightJersey(e.target.value ? Number(e.target.value) : null)
+                    }
+                    className="h-6 px-1.5 rounded border border-[#CBD5E1] bg-white text-[10.5px] font-semibold text-[#0F172A] cursor-pointer"
+                  >
+                    <option value="">Player Mode: Off</option>
+                    {Array.from({ length: 15 }, (_, idx) => idx + 1).map((num) => (
+                      <option key={num} value={num}>
+                        Spotlight #{num}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {/* Player Mode Timing Cue Banner */}
+            {droneFrame?.spotlightCue && spotlightJersey !== null && (
+              <div className="px-3 py-1 rounded-lg bg-[#FEF9C3] border border-[#FACC15] text-[11px] font-semibold text-[#713F12] flex items-center justify-between gap-2 shrink-0">
+                <span>
+                  <span className="font-mono-tabular font-bold mr-1.5">
+                    #{spotlightJersey} · P{droneFrame.spotlightCue.phaseNumber}
+                  </span>
+                  {droneFrame.spotlightCue.label} ({droneFrame.spotlightCue.role})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSpotlightJersey(null)}
+                  className="text-[10.5px] underline cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
 
             {tool === 'link' && (
               <div className="px-3 py-1.5 rounded-lg bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] flex flex-wrap items-center justify-between gap-2 shrink-0">
@@ -2119,7 +2481,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                     <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] flex flex-col gap-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-[#0F172A]">
-                          Phase {activePhaseIdx + 1} Voice Note
+                          Push-to-Talk Rugby Voice
                         </span>
                         {isRecordingVoice && (
                           <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[11px] font-bold text-[#DC2626]">
@@ -2137,15 +2499,15 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                             <button
                               type="button"
                               onClick={handleStopVoiceRecording}
-                              className="flex-1 min-h-11 px-3 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+                              className="flex-1 min-h-14 px-4 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-sm font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-sm"
                             >
-                              <Square className="w-3.5 h-3.5 fill-current" />
-                              <span>{autoBuildAfterVoice ? 'Stop & Add Phase' : 'Stop Listening'}</span>
+                              <Square className="w-4 h-4 fill-current" />
+                              <span>Stop & Build Chips</span>
                             </button>
                             <button
                               type="button"
                               onClick={handleCancelVoiceRecording}
-                              className="min-h-11 px-3 rounded-xl bg-white border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#475569] cursor-pointer"
+                              className="min-h-14 px-3 rounded-xl bg-white border border-[#CBD5E1] hover:border-[#62A9F1] text-xs font-semibold text-[#475569] cursor-pointer"
                             >
                               Cancel
                             </button>
@@ -2154,13 +2516,13 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                           <button
                             type="button"
                             onClick={handleStartVoiceRecording}
-                            className="w-full min-h-11 px-3 rounded-xl bg-[#EBF4FE] hover:bg-[#DBEAFE] border border-[#62A9F1] text-[#0F172A] text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                            className="w-full min-h-14 px-4 rounded-xl bg-[#EBF4FE] hover:bg-[#DBEAFE] border-2 border-[#62A9F1] text-[#0F172A] text-sm font-display font-bold flex items-center justify-center gap-2.5 cursor-pointer transition-colors shadow-xs"
                           >
-                            <Mic className="w-4 h-4 text-[#1A6FC4]" />
+                            <Mic className="w-5 h-5 text-[#1A6FC4]" />
                             <span>
-                              {activePhase.description.trim()
-                                ? `Record Phase ${activePhaseIdx + 1} Again`
-                                : `Record Phase ${activePhaseIdx + 1}`}
+                              {voiceParsedPlay
+                                ? 'Tap to Speak Play or Live Edit'
+                                : 'Push to Talk — Speak Play'}
                             </span>
                           </button>
                         )}
@@ -2182,7 +2544,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                             />
                           ))}
                           <span className="ml-1.5 text-[11px] font-semibold text-[#B91C1C]">
-                            Listening live on your device…
+                            Listening locally on your device…
                           </span>
                         </div>
                       )}
@@ -2227,12 +2589,31 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                     </div>
 
                     <div className="flex flex-col gap-1">
-                      <label
-                        htmlFor="phase-voice-transcript"
-                        className="text-[11px] font-semibold text-[#475569]"
-                      >
-                        Voice Transcript (editable)
-                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="phase-voice-transcript"
+                          className="text-[11px] font-semibold text-[#475569]"
+                        >
+                          Live Transcript (editable)
+                        </label>
+                        {activePhase.description.trim().length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextParsed = parseRugbyVoicePlay(activePhase.description);
+                              if (voiceParsedPlay) {
+                                setVoiceHistory((h) => [...h.slice(-9), voiceParsedPlay]);
+                              }
+                              setVoiceParsedPlay(nextParsed);
+                              setVoiceEditFeedback(null);
+                              notify(`Parsed ${nextParsed.phases.length} phase${nextParsed.phases.length === 1 ? '' : 's'} into chips`);
+                            }}
+                            className="text-[10.5px] font-bold text-[#1A6FC4] hover:underline cursor-pointer"
+                          >
+                            Parse to Chips
+                          </button>
+                        )}
+                      </div>
                       <textarea
                         id="phase-voice-transcript"
                         rows={3}
@@ -2240,14 +2621,41 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         onChange={(e) =>
                           updateActivePhase((ph) => ({ ...ph, description: e.target.value }))
                         }
-                        placeholder={
-                          activePhaseIdx === 0
-                            ? 'Tap Record and speak, e.g. "Phase 1: 9 gets it off the top, plays 6 in the vacuum, 7 and 12 clean outside the 15."'
-                            : 'Tap Record and speak, e.g. "Phase 2: 4, 5 and 3 come around the corner, 5 takes it off 9."'
-                        }
+                        placeholder='Speak or paste: "Scrum on the left, backline set flat, defenders drifting. 9 plays 10. 10 plays 12 who runs a short line off 10 and sets up a ruck in midfield with 6 and 8 cleaning."'
                         className="w-full p-2.5 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8] leading-relaxed resize-y"
                       />
                     </div>
+
+                    {voiceParsedPlay && voiceParsedPlay.phases.length > 0 && (
+                      <>
+                        <VoiceActionChips
+                          play={voiceParsedPlay}
+                          canUndo={voiceHistory.length > 0}
+                          editFeedback={voiceEditFeedback}
+                          onUpdatePlay={(next, summary) => {
+                            setVoiceHistory((h) => [...h.slice(-9), voiceParsedPlay]);
+                            setVoiceParsedPlay(next);
+                            setVoiceEditFeedback(summary);
+                          }}
+                          onRunVoiceEdit={handleRunVoiceEdit}
+                          onUndo={() => {
+                            if (voiceHistory.length === 0) return;
+                            const prev = voiceHistory[voiceHistory.length - 1];
+                            setVoiceHistory((h) => h.slice(0, -1));
+                            setVoiceParsedPlay(prev);
+                            setVoiceEditFeedback('Undid last change.');
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleApplyVoiceChipsToPitch()}
+                          className="w-full h-10 rounded-xl bg-[#1A6FC4] hover:bg-[#1558B0] text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+                        >
+                          <Check className="w-4 h-4" />
+                          <span>Apply Chips to Pitch</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 ) : (
                   /* Per-Player Boxes Mode */
@@ -2331,19 +2739,72 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                     </div>
                   )}
 
+                  {activePhase.lastVoiceCorrections && activePhase.lastVoiceCorrections.length > 0 && (
+                    <div className="px-3 py-1.5 rounded-xl bg-[#F0F9FF] border border-[#BAE6FD] text-[10.5px] text-[#0C4A6E] leading-snug">
+                      <span className="font-semibold">Voice cleaned:</span>{' '}
+                      {activePhase.lastVoiceCorrections.join(' · ')}
+                    </div>
+                  )}
+
                   {activePhase.lastWarning && (
                     <div className="px-3 py-2 rounded-xl bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] leading-snug">
                       {activePhase.lastWarning}
                     </div>
                   )}
 
+                  {activePhase.lastClauses && activePhase.lastClauses.length > 0 && (
+                    <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] divide-y divide-[#E2E8F0] overflow-hidden">
+                      <div className="px-3 py-1.5 bg-white text-[10px] font-bold uppercase tracking-wider text-[#64748B] flex items-center justify-between">
+                        <span>Phrase breakdown</span>
+                        <span>
+                          {activePhase.lastClauses.filter((c) => c.status === 'understood').length}/
+                          {activePhase.lastClauses.length} matched
+                        </span>
+                      </div>
+                      <ul className="max-h-40 overflow-y-auto divide-y divide-[#E2E8F0]">
+                        {activePhase.lastClauses.map((clause, cIdx) => {
+                          const ok = clause.status === 'understood';
+                          return (
+                            <li
+                              key={`${cIdx}-${clause.raw.slice(0, 12)}`}
+                              className={`px-3 py-1.5 text-[11px] leading-snug flex items-start gap-2 ${
+                                ok ? 'text-[#0F172A]' : 'bg-[#FEFCE8]/70 text-[#854D0E]'
+                              }`}
+                            >
+                              <span
+                                className={`mt-0.5 w-3.5 h-3.5 rounded-full shrink-0 flex items-center justify-center text-[9px] font-bold ${
+                                  ok
+                                    ? 'bg-[#DCFCE7] text-[#15803D]'
+                                    : 'bg-[#FEF08A] text-[#854D0E]'
+                                }`}
+                                aria-hidden="true"
+                              >
+                                {ok ? '✓' : '!'}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="font-medium break-words">“{clause.raw}”</div>
+                                <div
+                                  className={`text-[10.5px] ${
+                                    ok ? 'text-[#475569]' : 'text-[#A16207]'
+                                  }`}
+                                >
+                                  {clause.note}
+                                </div>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+
                   {!activePhase.lastSummary && (
                     <p className="px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-[11px] text-[#475569] leading-snug">
-                      Only players you name move (with flat/backward passes, straight lineout throws,
-                      and real ruck cleanouts + <strong className="text-[#0F172A]">#9</strong>{' '}
-                      reload). Fine-tune anytime with <strong className="text-[#0F172A]">Drag</strong>,{' '}
-                      <strong className="text-[#0F172A]">Link</strong>, or{' '}
-                      <strong className="text-[#0F172A]">Arrows</strong>.
+                      Speak or type normal rugby phrases — units (<strong className="text-[#0F172A]">locks</strong>,{' '}
+                      <strong className="text-[#0F172A]">back row</strong>, <strong className="text-[#0F172A]">midfield</strong>),{' '}
+                      <strong className="text-[#0F172A]">blindside / openside</strong>,{' '}
+                      <strong className="text-[#0F172A]">skip / screen passes</strong>, and{' '}
+                      <strong className="text-[#0F172A]">ruck cleanouts</strong>. You’ll see a phrase-by-phrase check after applying, and can always fine-tune with <strong className="text-[#0F172A]">Drag</strong>, <strong className="text-[#0F172A]">Link</strong>, or <strong className="text-[#0F172A]">Arrows</strong>.
                     </p>
                   )}
 

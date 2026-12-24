@@ -108,6 +108,14 @@ async function startServer() {
                       'transport.connect(createHMRHandler(handleMessage));',
                       '/* Vite HMR WebSocket disabled */',
                     )
+                    .replace(
+                      'else throw new SendBeforeConnectError("send was called before connect");',
+                      'else return;',
+                    )
+                    .replace(
+                      'else throw new SendBeforeConnectError("invoke was called before connect");',
+                      'else return void 0;',
+                    )
                     .replace('await waitForSuccessfulPing(url.href);', 'return;');
                   if (patched !== code) {
                     return { code: patched, map: null };

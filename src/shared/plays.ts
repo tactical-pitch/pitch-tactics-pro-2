@@ -351,19 +351,43 @@ export function evaluatePlayAtTime(
       }
     } else {
       // 'pass' | 'throw' | 'kick'
-      // Start slightly from passer's hands and track the moving receiver smoothly!
-      const startFrom = transfer.fromPlayerId ? fromMap.get(transfer.fromPlayerId) : null;
-      const startOff = startFrom ? getCarrierBallOffset(startFrom.team) : { dx: 0, dy: 0 };
-      const startX = startFrom ? clampPitchX(startFrom.x + startOff.dx) : fromStep.ball.x;
-      const startY = startFrom ? clampPitchY(startFrom.y + startOff.dy) : fromStep.ball.y;
-
-      const endOff = toPlayer ? getCarrierBallOffset(toPlayer.team) : { dx: 0, dy: 0 };
-      const endX = toPlayer ? clampPitchX(toPlayer.x + endOff.dx) : toStep.ball.x;
-      const endY = toPlayer ? clampPitchY(toPlayer.y + endOff.dy) : toStep.ball.y;
-
+      // Compute the passer's exact moving hand position at release (launchU) and
+      // the receiver's exact moving hand position at catch (catchU) so advancing
+      // players never cause the ball to snap backward on release or wobble in flight.
       const isCrispAir = transfer.kind === 'pass' || transfer.kind === 'throw';
       const launchU = isCrispAir ? 0.1 : 0.01;
       const catchU = isCrispAir ? 0.78 : 0.99;
+      const launchEased = easeInOutCubic(launchU);
+      const catchEased = easeInOutCubic(catchU);
+
+      const toStepPlayerMap = new Map<string, PlayStepPlayer>();
+      for (const tp of toStep.players) toStepPlayerMap.set(tp.id, tp);
+
+      const fromId = transfer.fromPlayerId ?? fromStep.ball.carrierId;
+      const toId = transfer.toPlayerId ?? toStep.ball.carrierId;
+      const fromStart = fromId ? fromMap.get(fromId) : null;
+      const fromEnd = fromId ? toStepPlayerMap.get(fromId) : null;
+      const toStart = toId ? fromMap.get(toId) : null;
+      const toEnd = toId ? toStepPlayerMap.get(toId) : null;
+
+      const releasePos =
+        fromStart && fromEnd
+          ? interpolatePlayerPosition(fromStart, fromEnd, launchEased)
+          : fromStart ?? null;
+      const releaseTeam = fromEnd?.team ?? fromStart?.team ?? 'home';
+      const startOff = releasePos ? getCarrierBallOffset(releaseTeam) : { dx: 0, dy: 0 };
+      const startX = releasePos ? clampPitchX(releasePos.x + startOff.dx) : fromStep.ball.x;
+      const startY = releasePos ? clampPitchY(releasePos.y + startOff.dy) : fromStep.ball.y;
+
+      const catchPos =
+        toStart && toEnd
+          ? interpolatePlayerPosition(toStart, toEnd, catchEased)
+          : toEnd ?? toPlayer ?? null;
+      const catchTeam = toEnd?.team ?? toStart?.team ?? 'home';
+      const endOff = catchPos ? getCarrierBallOffset(catchTeam) : { dx: 0, dy: 0 };
+      const endX = catchPos ? clampPitchX(catchPos.x + endOff.dx) : toStep.ball.x;
+      const endY = catchPos ? clampPitchY(catchPos.y + endOff.dy) : toStep.ball.y;
+
       const localAirU = isCrispAir
         ? Math.max(0, Math.min(1, (u - launchU) / (catchU - launchU)))
         : u;
@@ -377,8 +401,14 @@ export function evaluatePlayAtTime(
         ballZ = 0;
         carrierId = fromPlayer.id;
       } else if (u >= catchU) {
-        ballX = endX;
-        ballY = endY;
+        if (toPlayer) {
+          const liveOff = getCarrierBallOffset(toPlayer.team);
+          ballX = clampPitchX(toPlayer.x + liveOff.dx);
+          ballY = clampPitchY(toPlayer.y + liveOff.dy);
+        } else {
+          ballX = endX;
+          ballY = endY;
+        }
         ballZ = 0;
         carrierId = toPlayer?.id ?? toStep.ball.carrierId;
       } else {

@@ -28,6 +28,32 @@ export interface RenderPitchOptions {
   bannerSubtitle?: string;
   topOffsetPx?: number;
   bottomOffsetPx?: number;
+  /** Optional drone-cam metadata per player id (shoulder chevron, trails, spotlight) */
+  playerMeta?: Record<
+    string,
+    {
+      headingRad?: number;
+      isSpotlight?: boolean;
+      isDimmed?: boolean;
+      isDecoy?: boolean;
+      isHesitating?: boolean;
+      trail?: Array<{ x: number; y: number; alpha: number }>;
+    }
+  >;
+  /** Optional toggleable defender markers (Off / Hold / Drift / Rush) */
+  defenders?: Array<
+    PlayStepPlayer & {
+      headingRad?: number;
+      isHesitating?: boolean;
+      role?: string;
+    }
+  >;
+  /** Optional full running curve when Player Mode spotlights one jersey */
+  spotlightCurve?: Array<{ x: number; y: number }>;
+  /** Optional active ruck breakdown glow */
+  activeRuck?: { x: number; y: number } | null;
+  /** Optional separated shadow offset for airborne ball (px scaled by height) */
+  ballShadowOffset?: { x: number; y: number };
 }
 
 /**
@@ -260,13 +286,126 @@ export function renderRugbyPitchFrame(
     }
   }
 
+  // 5c. Active Ruck Ring (subtle tactical marker on ground)
+  if (opts.activeRuck) {
+    const rx0 = opts.activeRuck.x * w;
+    const ry0 = opts.activeRuck.y * h;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(rx0, ry0, Math.max(18, w * 0.022), 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(250, 204, 21, 0.14)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.65)';
+    ctx.lineWidth = Math.max(1.5, w * 0.0018);
+    ctx.setLineDash([4, 4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // 5d. Fading Running-Line Trails (toggleable drone-cam view)
+  if (opts.playerMeta) {
+    for (const p of opts.players) {
+      const meta = opts.playerMeta[p.id];
+      if (!meta?.trail || meta.trail.length < 2) continue;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (let i = 1; i < meta.trail.length; i++) {
+        const prev = meta.trail[i - 1];
+        const curr = meta.trail[i];
+        ctx.strokeStyle = meta.isSpotlight
+          ? `rgba(250, 204, 21, ${curr.alpha})`
+          : meta.isDecoy
+            ? `rgba(249, 115, 22, ${curr.alpha})`
+            : `rgba(98, 169, 241, ${curr.alpha})`;
+        ctx.lineWidth = meta.isSpotlight ? Math.max(2.6, w * 0.0032) : Math.max(1.8, w * 0.0022);
+        ctx.beginPath();
+        ctx.moveTo(prev.x * w, prev.y * h);
+        ctx.lineTo(curr.x * w, curr.y * h);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  // 5e. Player Mode Full Running Curve
+  if (opts.spotlightCurve && opts.spotlightCurve.length >= 2) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.72)';
+    ctx.lineWidth = Math.max(2.2, w * 0.0026);
+    ctx.setLineDash([Math.max(5, w * 0.006), Math.max(4, w * 0.004)]);
+    ctx.beginPath();
+    ctx.moveTo(opts.spotlightCurve[0].x * w, opts.spotlightCurve[0].y * h);
+    for (let i = 1; i < opts.spotlightCurve.length; i++) {
+      ctx.lineTo(opts.spotlightCurve[i].x * w, opts.spotlightCurve[i].y * h);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
   // 6. Player Jersey Tokens
   const tokenR = Math.max(7, Math.min(20, w * 0.0145));
+
+  // Optional toggleable defender markers (drawn underneath ball, red tactical rings)
+  if (opts.defenders && opts.defenders.length > 0) {
+    for (const def of opts.defenders) {
+      const dx = def.x * w;
+      const dy = def.y * h;
+      const isDimmed = opts.playerMeta && Object.values(opts.playerMeta).some((m) => m.isSpotlight);
+      ctx.save();
+      if (isDimmed) ctx.globalAlpha = 0.42;
+
+      // Hesitation/bite indicator during 0.25s decoy window
+      if (def.isHesitating) {
+        ctx.beginPath();
+        ctx.arc(dx, dy, tokenR * 1.48, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(249, 115, 22, 0.28)';
+        ctx.fill();
+        ctx.strokeStyle = '#F97316';
+        ctx.lineWidth = Math.max(2, tokenR * 0.16);
+        ctx.stroke();
+      }
+
+      // Directional shoulder chevron facing attack
+      if (typeof def.headingRad === 'number') {
+        ctx.save();
+        ctx.translate(dx, dy);
+        ctx.rotate(def.headingRad);
+        ctx.beginPath();
+        ctx.moveTo(tokenR * 1.24, 0);
+        ctx.lineTo(tokenR * 0.72, -tokenR * 0.44);
+        ctx.lineTo(tokenR * 0.72, tokenR * 0.44);
+        ctx.closePath();
+        ctx.fillStyle = def.isHesitating ? '#F97316' : 'rgba(239, 68, 68, 0.9)';
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      ctx.arc(dx, dy, tokenR * 0.92, 0, Math.PI * 2);
+      ctx.fillStyle = COLORS.AWAY_JERSEY;
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.3, tokenR * 0.12);
+      ctx.strokeStyle = '#7F1D1D';
+      ctx.stroke();
+
+      ctx.fillStyle = COLORS.AWAY_NUMBER;
+      ctx.font = `700 ${Math.round(tokenR * 0.8)}px "JetBrains Mono", monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(def.role === 'pillar' ? 'P' : def.role === 'backfield' ? 'F' : String(def.jersey), dx, dy + 0.5);
+      ctx.restore();
+    }
+  }
+
   for (const p of opts.players) {
     const cx = p.x * w;
     const cy = p.y * h;
+    const meta = opts.playerMeta?.[p.id];
     const isCarrier = opts.ball.carrierId === p.id;
-    const isHighlight = opts.highlightPlayerId === p.id;
+    const isHighlight = opts.highlightPlayerId === p.id || meta?.isSpotlight;
     const isPendingLink = opts.pendingLinkFromId === p.id;
 
     if (isPendingLink) {
@@ -302,18 +441,44 @@ export function renderRugbyPitchFrame(
     }
 
     ctx.save();
+    if (meta?.isDimmed) ctx.globalAlpha = 0.36;
+
+    // Subtle directional shoulder bar / chevron rotating smoothly to headingRad
+    if (typeof meta?.headingRad === 'number') {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(meta.headingRad);
+      ctx.beginPath();
+      ctx.moveTo(tokenR * 1.32, 0);
+      ctx.lineTo(tokenR * 0.8, -tokenR * 0.46);
+      ctx.lineTo(tokenR * 0.8, tokenR * 0.46);
+      ctx.closePath();
+      ctx.fillStyle = meta.isSpotlight
+        ? COLORS.GOLD
+        : meta.isDecoy
+          ? '#F97316'
+          : 'rgba(255, 255, 255, 0.92)';
+      ctx.fill();
+      ctx.restore();
+    }
+
     ctx.beginPath();
     ctx.arc(cx, cy + tokenR * 0.12, tokenR, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(6, 18, 41, 0.42)';
     ctx.fill();
-    ctx.restore();
 
     ctx.beginPath();
     ctx.arc(cx, cy, tokenR, 0, Math.PI * 2);
     ctx.fillStyle = p.team === 'home' ? COLORS.HOME_JERSEY : COLORS.AWAY_JERSEY;
     ctx.fill();
     ctx.lineWidth = Math.max(1.4, tokenR * 0.12);
-    ctx.strokeStyle = p.team === 'home' ? COLORS.BLACK_DEEP : '#7F1D1D';
+    ctx.strokeStyle = meta?.isSpotlight
+      ? COLORS.GOLD
+      : meta?.isDecoy
+        ? '#F97316'
+        : p.team === 'home'
+          ? COLORS.BLACK_DEEP
+          : '#7F1D1D';
     ctx.stroke();
 
     ctx.fillStyle = p.team === 'home' ? COLORS.HOME_NUMBER : COLORS.AWAY_NUMBER;
@@ -321,6 +486,7 @@ export function renderRugbyPitchFrame(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(String(p.jersey), cx, cy + 0.5);
+    ctx.restore();
   }
 
   // 7. Rugby Ball with Airborne Shadow & Height
@@ -329,19 +495,21 @@ export function renderRugbyPitchFrame(
   const ballZ = Math.max(0, opts.ball.z);
 
   if (ballZ > 0.02) {
+    const shOffX = opts.ballShadowOffset?.x ?? ballZ * tokenR * 0.42;
+    const shOffY = opts.ballShadowOffset?.y ?? tokenR * 0.2 + ballZ * tokenR * 0.72;
     ctx.save();
-    ctx.translate(bx, by + tokenR * 0.2);
+    ctx.translate(bx + shOffX, by + shOffY);
     ctx.rotate(-0.35);
-    ctx.scale(1, 0.6);
+    ctx.scale(1, 0.58);
     ctx.beginPath();
-    ctx.arc(0, 0, Math.max(4, tokenR * 0.56 * (1 - ballZ * 0.25)), 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(6, 18, 41, 0.38)';
+    ctx.arc(0, 0, Math.max(4, tokenR * 0.62 * (1 - ballZ * 0.28)), 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(6, 18, 41, ${Math.max(0.18, 0.44 - ballZ * 0.18)})`;
     ctx.fill();
     ctx.restore();
   }
 
-  const liftPx = ballZ * tokenR * 1.9;
-  const scaleBoost = 1 + ballZ * 0.42;
+  const liftPx = ballZ * tokenR * 2.1;
+  const scaleBoost = 1 + ballZ * 0.48;
   const rx = Math.max(6, tokenR * 0.62) * scaleBoost;
   const ry = rx * 0.62;
 

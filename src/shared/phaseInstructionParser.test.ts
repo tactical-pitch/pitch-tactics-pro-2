@@ -61,8 +61,25 @@ test('pass chain moves ball flat/backward across beats and leaves unmentioned pl
   assert.ok(p12End.x > p12Start.x + 0.05, '#12 should advance forward');
   assert.equal(final.ball.carrierId, 'home-12');
 
-  // Unmentioned players (#1..#8, #11, #13, #14, #15) MUST stay exactly where they started
-  for (const j of [1, 2, 3, 4, 5, 6, 7, 8, 11, 13, 14, 15]) {
+  // Passer and receiver must advance forward onto the pass while keeping every pass legal
+  const p9Start = prev.players.find((p) => p.jersey === 9)!;
+  const p10Start = prev.players.find((p) => p.jersey === 10)!;
+  assert.ok(s0.players.find((p) => p.jersey === 9)!.x > p9Start.x, '#9 must move forward into pass');
+  assert.ok(
+    s0.players.find((p) => p.jersey === 10)!.x > p10Start.x,
+    '#10 must move forward onto the ball (never static)',
+  );
+
+  // Full attacking backline (#10..#15) must advance forward together on pass beats
+  for (const j of [11, 13, 14, 15]) {
+    const before = prev.players.find((p) => p.jersey === j)!;
+    const after = final.players.find((p) => p.jersey === j)!;
+    assert.ok(after.x > before.x + 0.04, `#${j} must advance forward with the backline`);
+    assert.equal(after.y, before.y, `#${j} preserves lateral y lane`);
+  }
+
+  // Unmentioned forwards (#1..#8) stay where placed on pure backline pass chains
+  for (const j of [1, 2, 3, 4, 5, 6, 7, 8]) {
     const before = prev.players.find((p) => p.jersey === j)!;
     const after = final.players.find((p) => p.jersey === j)!;
     assert.equal(after.x, before.x, `#${j} x must not move`);
@@ -123,10 +140,10 @@ test('ruck cleanout creates carry, sets ball on ground, enters cleaners through 
   const p9Ruck = ruckBeat.players.find((p) => p.jersey === 9)!;
   assert.ok(p9Ruck.x < ruckBeat.ball.x, '#9 must reload behind the new ruck');
 
-  // Unmentioned backs stay put
+  // Attacking backline advances forward together with the pass (never static)
   const p15Before = prev.players.find((p) => p.jersey === 15)!;
   const p15After = ruckBeat.players.find((p) => p.jersey === 15)!;
-  assert.equal(p15After.x, p15Before.x);
+  assert.ok(p15After.x > p15Before.x, '#15 must advance forward with the backline on pass beat');
   assert.equal(p15After.y, p15Before.y);
 });
 
@@ -251,9 +268,172 @@ test('unmatched text leaves every player untouched and gives helpful warning', (
   assert.equal(res.steps.length, 1);
   assert.equal(res.movedJerseys.length, 0);
   assert.ok(res.warning);
+  assert.equal(res.clauses.length, 1);
+  assert.equal(res.clauses[0].status, 'unrecognized');
   for (const p of res.steps[0].players) {
     const before = prev.players.find((bp) => bp.jersey === p.jersey)!;
     assert.equal(p.x, before.x);
     assert.equal(p.y, before.y);
   }
 });
+
+test('sweep blind moves named backs toward blindside without triggering #6', () => {
+  const prev = makeBaseStep();
+  // Put ball near top touchline so blindside = smaller y (upward)
+  prev.ball = { x: 0.45, y: 0.25, carrierId: 'home-9' };
+
+  const res = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description: '10, 13 and 15 sweep blind',
+    prevStep: prev,
+  });
+
+  assert.deepEqual(res.movedJerseys, [10, 13, 15]);
+  const s = res.steps[0];
+  for (const j of [10, 13, 15]) {
+    const pAfter = s.players.find((p) => p.jersey === j)!;
+    assert.equal(pAfter.pathStyle, 'corner');
+    assert.ok(pAfter.y < prev.ball.y, `#${j} must sweep toward blindside (smaller y)`);
+  }
+  assert.equal(s.players.find((p) => p.jersey === 6)!.x, prev.players.find((p) => p.jersey === 6)!.x);
+});
+
+test('unit groups expand cleanly: locks, back row, midfield', () => {
+  const prev = makeBaseStep();
+  const res = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description: '9 passes to 12, locks hit the ruck, back row comes around the corner',
+    prevStep: prev,
+  });
+
+  assert.ok(res.movedJerseys.includes(4) && res.movedJerseys.includes(5), 'locks = #4 and #5');
+  assert.ok(
+    res.movedJerseys.includes(6) && res.movedJerseys.includes(7) && res.movedJerseys.includes(8),
+    'back row = #6, #7, #8',
+  );
+  const final = res.steps[res.steps.length - 1];
+  assert.equal(final.ball.carrierId, null, 'ruck must set ball on ground');
+  assert.ok(final.players.find((p) => p.jersey === 4)!.x < final.ball.x, '#4 behind ball');
+  assert.ok(final.players.find((p) => p.jersey === 5)!.x < final.ball.x, '#5 behind ball');
+});
+
+test('voice homophone cleanup fixes common speech recognition mistakes', () => {
+  const prev = makeBaseStep();
+  prev.ball = { x: 0.425, y: prev.players.find((p) => p.jersey === 10)!.y, carrierId: 'home-10' };
+
+  const res = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description: 'then passes to 12, seven and queen hit the rock',
+    prevStep: prev,
+  });
+
+  assert.ok(res.voiceCorrections.length >= 2, 'should report voice corrections');
+  assert.equal(res.transfers[0].kind, 'pass');
+  assert.equal(res.transfers[0].from, 10);
+  assert.equal(res.transfers[0].to, 12);
+  const final = res.steps[res.steps.length - 1];
+  assert.equal(final.ball.carrierId, null, 'cleaned rock->ruck sets ball on ground');
+  assert.ok(res.movedJerseys.includes(7));
+});
+
+test('skip/miss pass goes directly from passer to target over skipped jersey', () => {
+  const prev = makeBaseStep();
+  const res = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description: '9 misses 10 to 12',
+    prevStep: prev,
+  });
+
+  assert.equal(res.steps.length, 1);
+  assert.equal(res.steps[0].ballTransfer?.kind, 'pass');
+  assert.equal(res.steps[0].ballTransfer?.fromPlayerId, 'home-9');
+  assert.equal(res.steps[0].ballTransfer?.toPlayerId, 'home-12');
+  assert.equal(res.steps[0].ball.carrierId, 'home-12');
+  assert.ok(res.steps[0].players.find((p) => p.jersey === 12)!.x <= res.steps[0].players.find((p) => p.jersey === 9)!.x);
+});
+
+test('pronoun memory handles follow-up he/kick and compound receive + set ruck', () => {
+  const prev = makeBaseStep();
+  const kickRes = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description: '9 passes to 10 and he kicks 20m deep',
+    prevStep: prev,
+  });
+
+  assert.equal(kickRes.steps.length, 2);
+  assert.equal(kickRes.steps[1].ballTransfer?.kind, 'kick');
+  assert.equal(kickRes.steps[1].ballTransfer?.fromPlayerId, 'home-10');
+
+  const ruckRes = applyManualPhaseInstructions({
+    phaseNumber: 2,
+    description: '4, 5, 3 come around the corner, 5 gets the ball off 9 to set up the 2nd ruck',
+    prevStep: prev,
+  });
+
+  assert.ok(ruckRes.steps.length >= 2, 'should emit pass beat AND ruck contact beat');
+  const final = ruckRes.steps[ruckRes.steps.length - 1];
+  assert.equal(final.ball.carrierId, null, '2nd ruck sets ball on ground');
+  assert.ok(ruckRes.movedJerseys.includes(9), '#9 reloads behind ruck');
+});
+
+test('scrum base pick transfers ball from #9 to #8 and advances', () => {
+  const prev = makeBaseStep();
+  const res = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description: '8 picks from the base',
+    prevStep: prev,
+  });
+
+  assert.equal(res.steps.length, 1);
+  assert.equal(res.steps[0].ball.carrierId, 'home-8');
+  assert.ok(res.steps[0].players.find((p) => p.jersey === 8)!.x > prev.players.find((p) => p.jersey === 8)!.x);
+});
+
+test('partial failure reports exact unmatched phrase instead of failing silently', () => {
+  const prev = makeBaseStep();
+  const res = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description: 'From the lineout, 9 passes to 10, make it look sharp, 12 runs 5m forward',
+    prevStep: prev,
+  });
+
+  assert.ok(res.warning && res.warning.includes('make it look sharp'));
+  const contextClause = res.clauses.find((c) => /lineout/i.test(c.raw));
+  const badClause = res.clauses.find((c) => /look sharp/i.test(c.raw));
+  const passClause = res.clauses.find((c) => /9 passes to 10/i.test(c.raw));
+  assert.equal(contextClause?.status, 'understood');
+  assert.equal(passClause?.status, 'understood');
+  assert.equal(badClause?.status, 'unrecognized');
+});
+
+test('all placeholder examples from PlayDesignerModal parse cleanly without warnings', () => {
+  const prev = makeBaseStep();
+  prev.players.find((p) => p.jersey === 2)!.x = 0.72;
+  prev.players.find((p) => p.jersey === 2)!.y = 0.05;
+  prev.ball = { x: 0.72, y: 0.05, carrierId: 'home-5' };
+
+  const p1 = applyManualPhaseInstructions({
+    phaseNumber: 1,
+    description:
+      'From the lineout, 9 receives off the top from the jumper, 9 plays 6 in the vacuum, 7 and 12 clean to create a ruck just outside the 15m.',
+    prevStep: prev,
+    lineoutOrder: [1, 3, 4, 5, 7],
+  });
+  assert.equal(p1.warning, null, `Phase 1 warning: ${p1.warning}`);
+
+  const p2 = applyManualPhaseInstructions({
+    phaseNumber: 2,
+    description: '4, 5, 3 come around the corner, 5 gets the ball off 9 to set up the 2nd ruck.',
+    prevStep: p1.steps[p1.steps.length - 1],
+  });
+  assert.equal(p2.warning, null, `Phase 2 warning: ${p2.warning}`);
+
+  const p3 = applyManualPhaseInstructions({
+    phaseNumber: 3,
+    description:
+      '10, 13 and 15 sweep blind, 2 runs short off 9, 9 passes behind his back to 10, 13 runs short off 10, 10 plays 15 behind 13.',
+    prevStep: p2.steps[p2.steps.length - 1],
+  });
+  assert.equal(p3.warning, null, `Phase 3 warning: ${p3.warning}`);
+});
+
