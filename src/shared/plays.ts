@@ -1301,10 +1301,10 @@ function buildScrumCrash1012(): TacticalPlay {
     steps: [
       {
         id: 'sc1-s0',
-        label: 'Center scrum engagement',
+        label: 'Center scrum — #9 on the ball',
         durationSec: 0.9,
         players: s0,
-        ball: ballOnPlayer(s0, 'home-8'),
+        ball: ballOnPlayer(s0, 'home-9'),
         ballTransfer: null,
         drawings: [
           arrow('sc1-a1', 0.59, 0.75, 0.74, 0.62, '#FACC15'),
@@ -1313,11 +1313,11 @@ function buildScrumCrash1012(): TacticalPlay {
       },
       {
         id: 'sc1-s1',
-        label: '#8 controls, #9 clears fast',
+        label: '#9 steps & scans flat line',
         durationSec: 0.9,
         players: s1,
         ball: ballOnPlayer(s1, 'home-9'),
-        ballTransfer: { kind: 'pass', fromPlayerId: 'home-8', toPlayerId: 'home-9', peakZ: 0.14 },
+        ballTransfer: { kind: 'carry', fromPlayerId: 'home-9', toPlayerId: 'home-9', peakZ: 0 },
         drawings: [],
       },
       {
@@ -1378,20 +1378,20 @@ function buildScrumBlindside8911(): TacticalPlay {
     steps: [
       {
         id: 'sb-s0',
-        label: 'Left 15m scrum — set blindside',
+        label: 'Left 15m scrum — #9 on the ball',
         durationSec: 0.9,
         players: s0,
-        ball: ballOnPlayer(s0, 'home-8'),
+        ball: ballOnPlayer(s0, 'home-9'),
         ballTransfer: null,
         drawings: [arrow('sb-a1', 0.65, 0.26, 0.78, 0.14, '#FACC15')],
       },
       {
         id: 'sb-s1',
-        label: '#8 picks & attacks narrow edge',
+        label: '#9 feeds #8 attacking narrow edge',
         durationSec: 1.0,
         players: s1,
         ball: ballOnPlayer(s1, 'home-8'),
-        ballTransfer: { kind: 'carry', fromPlayerId: 'home-8', toPlayerId: 'home-8', peakZ: 0 },
+        ballTransfer: { kind: 'pass', fromPlayerId: 'home-9', toPlayerId: 'home-8', peakZ: 0.14 },
         drawings: [],
       },
       {

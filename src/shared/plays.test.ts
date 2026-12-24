@@ -312,5 +312,27 @@ test('sanitizeTacticalPlay and built-in lineout wrap preserve corner pathStyle o
   assert.equal(sanitized.steps[3].players.find((p) => p.id === 'home-5')?.pathStyle, 'corner');
 });
 
+test('all scrum formations and built-in scrum plays start with the ball on #9', () => {
+  for (const formation of ['scrum_left', 'scrum_center', 'scrum_right'] as const) {
+    const gen = generateFormationPositions({
+      twoTeams: true,
+      playersPerTeam: 15,
+      formation,
+      zone: 'halfway',
+      lineoutSize: 5,
+    });
+    assert.equal(gen.ballCarrierId, 'home-9', `${formation} must start with ball on #9`);
+    const p9 = gen.players.find((p) => p.id === 'home-9')!;
+    assert.ok(Math.hypot(gen.ballX - p9.x, gen.ballY - p9.y) < 0.03);
+  }
 
-
+  const scrumPlays = BUILTIN_PLAYS.filter((p) => p.category === 'scrum');
+  assert.ok(scrumPlays.length >= 3);
+  for (const play of scrumPlays) {
+    assert.equal(
+      play.steps[0].ball.carrierId,
+      'home-9',
+      `${play.name} must start with ball on #9`,
+    );
+  }
+});

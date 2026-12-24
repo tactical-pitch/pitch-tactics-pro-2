@@ -92,10 +92,35 @@ async function startServer() {
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const enableHmr = process.env['ENABLE_HMR'] === 'true';
     const vite = await createViteServer({
+      plugins: enableHmr
+        ? []
+        : [
+            {
+              name: 'disable-vite-hmr-client-ws',
+              enforce: 'post',
+              transform(code, id) {
+                const cleanId = id.replace(/\\/g, '/').replace(/\?.*$/, '');
+                if (cleanId.endsWith('/vite/dist/client/client.mjs')) {
+                  const patched = code
+                    .replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* Vite HMR WebSocket disabled */',
+                    )
+                    .replace('await waitForSuccessfulPing(url.href);', 'return;');
+                  if (patched !== code) {
+                    return { code: patched, map: null };
+                  }
+                }
+                return undefined;
+              },
+            },
+          ],
       server: {
         middlewareMode: true,
-        hmr: process.env['DISABLE_HMR'] === 'true' ? false : { server },
+        hmr: enableHmr ? { server } : false,
+        ws: enableHmr ? { server } : false,
       },
       appType: 'spa',
     });

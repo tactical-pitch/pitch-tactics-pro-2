@@ -284,10 +284,26 @@ export function generateFormationPositions(
   let ballY = 0.50;
   let ballCarrierId: string | null = null;
 
-  if (config.formation === 'scrum_left') {
-    ballY = PITCH_BOUNDS.TRAM_TOP_15;
-  } else if (config.formation === 'scrum_right') {
-    ballY = PITCH_BOUNDS.TRAM_BOTTOM_15;
+  if (
+    config.formation === 'scrum_left' ||
+    config.formation === 'scrum_center' ||
+    config.formation === 'scrum_right'
+  ) {
+    const scrumY =
+      config.formation === 'scrum_center'
+        ? 0.50
+        : config.formation === 'scrum_left'
+          ? PITCH_BOUNDS.TRAM_TOP_15
+          : PITCH_BOUNDS.TRAM_BOTTOM_15;
+    ballY = scrumY;
+    if (config.playersPerTeam >= 9) {
+      const scrumHalf = players.find((p) => p.id === 'home-9');
+      if (scrumHalf) {
+        ballCarrierId = 'home-9';
+        ballX = clampX(scrumHalf.x + 0.015);
+        ballY = clampY(scrumHalf.y + 0.007);
+      }
+    }
   } else if (config.formation === 'lineout_left') {
     ballY = 0.055;
     if (config.playersPerTeam >= 2) {
