@@ -7,7 +7,6 @@ import dotenv from 'dotenv';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import { RoomManager } from './server/roomManager.ts';
-import { generateRugbyPhase, type GeneratePhaseRequest } from './server/playGenerator.ts';
 import type { ClientMessage } from './src/shared/types.ts';
 
 dotenv.config();
@@ -38,63 +37,11 @@ async function startServer() {
     res.json(summary);
   });
 
-  app.post('/api/plays/generate-phase', async (req, res) => {
-    try {
-      const body = req.body as Partial<GeneratePhaseRequest> | undefined;
-      if (!body || !body.previousStep || !Array.isArray(body.previousStep.players)) {
-        res.status(400).json({ error: 'Invalid phase request payload.' });
-        return;
-      }
-      const mode = body.mode === 'players' ? 'players' : 'text';
-      const description = typeof body.description === 'string' ? body.description.trim() : '';
-      const hasPlayerInstructions =
-        body.playerInstructions &&
-        Object.values(body.playerInstructions).some(
-          (v) => typeof v === 'string' && v.trim().length > 0,
-        );
-
-      if (mode === 'text' && !description) {
-        res.status(400).json({ error: 'Describe what happens in this phase first.' });
-        return;
-      }
-      if (mode === 'players' && !hasPlayerInstructions && !description) {
-        res.status(400).json({ error: 'Enter at least one player instruction or a phase cue.' });
-        return;
-      }
-
-      const result = await generateRugbyPhase({
-        formation: body.formation ?? 'open_play_center',
-        zone: body.zone ?? 'halfway',
-        lineoutOrder: Array.isArray(body.lineoutOrder)
-          ? body.lineoutOrder.map((n) => Number(n)).filter((n) => n >= 1 && n <= 15)
-          : undefined,
-        phaseNumber: Math.max(1, Math.min(12, Math.round(Number(body.phaseNumber) || 1))),
-        mode,
-        description,
-        playerInstructions: body.playerInstructions ?? {},
-        autoFillUnmentioned: Boolean(body.autoFillUnmentioned),
-        previousStep: body.previousStep,
-      });
-
-      res.json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to generate phase.';
-      const errStatus = (err as { status?: number } | null)?.status;
-      console.error('Play phase generation error:', err);
-      const status = msg.includes('GEMINI_API_KEY')
-        ? 503
-        : errStatus === 429 || /RESOURCE_EXHAUSTED|usage limit/i.test(msg)
-          ? 429
-          : 500;
-      res.status(status).json({ error: msg });
-    }
-  });
-
   app.use('/api', (req, res) => {
-    if (req.path === '/plays/transcribe-voice') {
+    if (req.path === '/plays/transcribe-voice' || req.path === '/plays/generate-phase') {
       res.status(410).json({
         error:
-          'Voice-to-text now runs directly in your browser. Hard-refresh this page to load the latest version.',
+          'Play Designer is now 100% manual. Hard-refresh this page to load the latest version.',
       });
       return;
     }
@@ -148,7 +95,7 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        ws: process.env['DISABLE_HMR'] === 'true' ? false : { server },
+        hmr: process.env['DISABLE_HMR'] === 'true' ? false : { server },
       },
       appType: 'spa',
     });

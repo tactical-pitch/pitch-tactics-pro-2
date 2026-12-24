@@ -220,6 +220,8 @@ export interface PlayStep {
   ball: PlayStepBall;
   ballTransfer: BallTransfer | null;
   drawings: TelestratorDrawing[];
+  notes?: string;
+  playerNotes?: Record<string, string>;
 }
 
 export interface TacticalPlay {

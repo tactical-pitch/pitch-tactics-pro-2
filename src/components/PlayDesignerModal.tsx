@@ -7,7 +7,6 @@ import {
   Download,
   Hand,
   Link2,
-  Loader2,
   Mic,
   Pause,
   Play,
@@ -18,14 +17,13 @@ import {
   Square,
   Trash2,
   Undo2,
-  Users,
-  Wand2,
   X,
 } from 'lucide-react';
 import { renderRugbyPitchFrame } from '../lib/pitchRenderer';
 import { loadLocalCustomPlays, saveLocalCustomPlays } from '../lib/playStorage';
 import { exportPlayToVideo } from '../lib/videoExporter';
 import { generateFormationPositions, LINEOUT_NUMBERS } from '../shared/formations';
+import { applyManualPhaseInstructions } from '../shared/phaseInstructionParser';
 import {
   clampPitchX,
   clampPitchY,
@@ -37,16 +35,6 @@ import {
   TRANSFER_LABELS,
   ZONE_LABELS,
 } from '../shared/plays';
-import {
-  ATTACK_SHAPE_OPTIONS,
-  generateLocalRugbyPhase,
-  PHASE_ACTION_PRESETS,
-  SUPPORT_FOCUS_OPTIONS,
-  syncSupportForStep,
-  type AttackShape,
-  type PhaseActionPreset,
-  type SupportFocus,
-} from '../shared/rugbyEngine';
 import type {
   BallTransferKind,
   DrawingColor,
@@ -161,13 +149,9 @@ interface PhaseDraft {
   mode: 'text' | 'voice' | 'players';
   description: string;
   playerInstructions: Record<string, string>;
-  autoFillUnmentioned: boolean;
-  attackShape?: AttackShape;
-  supportFocus?: SupportFocus;
-  actionPreset?: PhaseActionPreset;
   steps: PlayStep[];
-  rationale: string;
-  corrections: string[];
+  lastSummary?: string;
+  lastWarning?: string | null;
 }
 
 function createEmptyPhase(index: number): PhaseDraft {
@@ -176,14 +160,40 @@ function createEmptyPhase(index: number): PhaseDraft {
     mode: 'text',
     description: '',
     playerInstructions: {},
-    autoFillUnmentioned: true,
-    attackShape: '1-3-3-1',
-    supportFocus: 'fold_corner',
-    actionPreset: 'auto',
     steps: [],
-    rationale: '',
-    corrections: [],
+    lastSummary: '',
+    lastWarning: null,
   };
+}
+
+function cleanPlayerNotes(notes: Record<string, string>): Record<string, string> | undefined {
+  const cleaned: Record<string, string> = {};
+  for (const [key, val] of Object.entries(notes)) {
+    const trimmed = val.trim();
+    if (trimmed.length > 0) {
+      cleaned[key] = trimmed.slice(0, 200);
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+function buildManualStepLabel(
+  phaseNumber: number,
+  description: string,
+  playerInstructions: Record<string, string>,
+): string {
+  const trimmed = description.trim().replace(/\s+/g, ' ');
+  if (trimmed.length > 0) {
+    return trimmed.length > 64 ? `${trimmed.slice(0, 61)}…` : trimmed;
+  }
+  const activePlayers = Object.entries(playerInstructions)
+    .filter(([, v]) => v.trim().length > 0)
+    .map(([k]) => `#${k}`);
+  if (activePlayers.length > 0) {
+    const summary = activePlayers.slice(0, 5).join(', ');
+    return `Phase ${phaseNumber}: ${summary}${activePlayers.length > 5 ? '…' : ''}`;
+  }
+  return `Phase ${phaseNumber}`;
 }
 
 function deriveFormation(
@@ -323,10 +333,11 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
         const homeOnly = s.players.filter((p) => p.team === 'home');
         return {
           id: `loaded-phase-${idx}-${s.id}`,
-          mode: 'text' as const,
-          description: s.label,
-          playerInstructions: {},
-          autoFillUnmentioned: true,
+          mode: (s.playerNotes && Object.keys(s.playerNotes).length > 0 && !s.notes
+            ? 'players'
+            : 'text') as 'text' | 'voice' | 'players',
+          description: s.notes ?? s.label,
+          playerInstructions: s.playerNotes ? { ...s.playerNotes } : {},
           steps: [
             {
               ...s,
@@ -343,8 +354,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               ),
             },
           ],
-          rationale: '',
-          corrections: [],
         };
       });
       return rest;
@@ -363,7 +372,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [playTime, setPlayTime] = useState(0);
-  const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -711,7 +719,44 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   };
 
   const updateActivePhase = (updater: (ph: PhaseDraft) => PhaseDraft) => {
-    setPhases((prev) => prev.map((ph, idx) => (idx === activePhaseIdx ? updater(ph) : ph)));
+    setPhases((prev) =>
+      prev.map((ph, idx) => {
+        if (idx !== activePhaseIdx) return ph;
+        const next = updater(ph);
+        // Keep manual label/notes synced with the live step when the phase already exists on the pitch
+        if (
+          next.steps.length > 0 &&
+          (next.description !== ph.description || next.playerInstructions !== ph.playerInstructions)
+        ) {
+          const trimmedNotes = next.description.trim().slice(0, 600);
+          const cleanedPlayers = cleanPlayerNotes(next.playerInstructions);
+          const nextLabel = buildManualStepLabel(idx + 1, next.description, next.playerInstructions);
+          const lastIdx = next.steps.length - 1;
+          return {
+            ...next,
+            steps: next.steps.map((s, sIdx) => {
+              if (sIdx !== lastIdx) return s;
+              const updated: PlayStep = {
+                ...s,
+                label: nextLabel,
+              };
+              if (trimmedNotes) {
+                updated.notes = trimmedNotes;
+              } else {
+                delete updated.notes;
+              }
+              if (cleanedPlayers) {
+                updated.playerNotes = cleanedPlayers;
+              } else {
+                delete updated.playerNotes;
+              }
+              return updated;
+            }),
+          };
+        }
+        return next;
+      }),
+    );
   };
 
   const teardownVoiceResources = () => {
@@ -736,201 +781,56 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     };
   }, []);
 
-  const handleBuildLocalPhase = (descriptionOverride?: string, targetPhaseIdx?: number) => {
-    const idxToBuild = targetPhaseIdx ?? activePhaseIdx;
-    const targetPhase = phasesRef.current[idxToBuild] ?? phases[idxToBuild];
-    if (!targetPhase || generating) return;
+  const handleSaveManualPhase = (descriptionOverride?: string, targetPhaseIdx?: number) => {
+    const idxToSave = targetPhaseIdx ?? activePhaseIdx;
+    const targetPhase = phasesRef.current[idxToSave] ?? phases[idxToSave];
+    if (!targetPhase) return;
     setGenError(null);
 
     const effectiveDesc =
       descriptionOverride !== undefined ? descriptionOverride : targetPhase.description;
-    const apiMode: 'text' | 'players' = targetPhase.mode === 'players' ? 'players' : 'text';
-    const hasPresetAction = Boolean(targetPhase.actionPreset && targetPhase.actionPreset !== 'auto');
-    const hasPlayerNotes = Object.values(targetPhase.playerInstructions).some(
-      (v) => v.trim().length > 0,
+    const prevStep = getPreviousStepForPhase(idxToSave);
+
+    setIsPlaying(false);
+    setPlayTime(0);
+
+    const result = applyManualPhaseInstructions({
+      phaseNumber: idxToSave + 1,
+      description: effectiveDesc,
+      playerInstructions: targetPhase.playerInstructions,
+      prevStep,
+      lineoutOrder: phase === 'lineout' ? lineoutOrder : undefined,
+    });
+
+    setPhases((prev) =>
+      prev.map((ph, idx) =>
+        idx === idxToSave
+          ? {
+              ...ph,
+              description: effectiveDesc,
+              steps: result.steps,
+              lastSummary: result.summary,
+              lastWarning: result.warning,
+            }
+          : ph,
+      ),
     );
 
-    if (apiMode === 'text' && !effectiveDesc.trim() && !hasPresetAction) {
-      setGenError('Pick a Quick Action above, type a rugby cue, or record a voice note first.');
-      return;
-    }
-    if (apiMode === 'players' && !effectiveDesc.trim() && !hasPlayerNotes && !hasPresetAction) {
-      setGenError('Enter an instruction for at least one player or pick a Quick Action.');
-      return;
-    }
-
-    const prevStep = getPreviousStepForPhase(idxToBuild);
-    setIsPlaying(false);
-    setPlayTime(0);
-
-    try {
-      const result = generateLocalRugbyPhase({
-        formation: effectiveConfig.formation,
-        zone: effectiveConfig.zone,
-        lineoutOrder: phase === 'lineout' ? lineoutOrder : undefined,
-        phaseNumber: idxToBuild + 1,
-        mode: apiMode,
-        description: effectiveDesc,
-        playerInstructions: targetPhase.playerInstructions,
-        autoFillUnmentioned: targetPhase.autoFillUnmentioned,
-        attackShape: targetPhase.attackShape ?? '1-3-3-1',
-        supportFocus: targetPhase.supportFocus ?? 'fold_corner',
-        actionPreset: targetPhase.actionPreset ?? 'auto',
-        previousStep: {
-          players: prevStep.players,
-          ball: prevStep.ball,
-          label: prevStep.label,
-          ballTransfer: prevStep.ballTransfer,
-        },
-      });
-
-      setPhases((prev) =>
-        prev.map((ph, idx) =>
-          idx === idxToBuild
-            ? {
-                ...ph,
-                description: effectiveDesc,
-                steps: result.steps,
-                rationale: result.rationale,
-                corrections: result.corrections,
-              }
-            : ph,
-        ),
-      );
-
-      const firstBeatFlatIdx = getFlatStartIdxForPhase(idxToBuild);
-      setActiveFlatStepIdx(firstBeatFlatIdx + result.steps.length - 1);
-      notify(
-        `Phase ${idxToBuild + 1} built instantly (${result.steps.length} beat${
-          result.steps.length === 1 ? '' : 's'
-        })`,
-      );
-    } catch (err) {
-      setGenError(err instanceof Error ? err.message : 'Could not build this phase.');
-    }
-  };
-
-  const handleSyncSupport = () => {
-    const shape = activePhase?.attackShape ?? '1-3-3-1';
-    const focus = activePhase?.supportFocus ?? 'fold_corner';
-    setIsPlaying(false);
-    setPlayTime(0);
-    updateFlatStep(activeFlatStepIdx, (step) =>
-      syncSupportForStep({
-        step,
-        attackShape: shape,
-        supportFocus: focus,
-      }),
+    const firstBeatFlatIdx = getFlatStartIdxForPhase(idxToSave);
+    setActiveFlatStepIdx(firstBeatFlatIdx + result.steps.length - 1);
+    notify(
+      result.movedJerseys.length > 0
+        ? `Phase ${idxToSave + 1}: moved ${result.movedJerseys.map((j) => `#${j}`).join(', ')} (${
+            result.steps.length
+          } beat${result.steps.length === 1 ? '' : 's'})`
+        : result.warning
+          ? `Phase ${idxToSave + 1} notes saved — no player moves matched`
+          : `Phase ${idxToSave + 1} added — drag players & ball into place`,
     );
-    notify(`Synced support (${shape})`);
-  };
-
-  const handleRefineWithAI = async (descriptionOverride?: string, targetPhaseIdx?: number) => {
-    const idxToBuild = targetPhaseIdx ?? activePhaseIdx;
-    const targetPhase = phases[idxToBuild];
-    if (!targetPhase || generating) return;
-    setGenError(null);
-
-    const effectiveDesc =
-      descriptionOverride !== undefined ? descriptionOverride : targetPhase.description;
-    const apiMode: 'text' | 'players' = targetPhase.mode === 'players' ? 'players' : 'text';
-
-    if (apiMode === 'text' && !effectiveDesc.trim()) {
-      setGenError(
-        targetPhase.mode === 'voice'
-          ? 'Record your voice instructions (or type a transcript) before generating.'
-          : 'Describe what happens in this phase before generating.',
-      );
-      return;
-    }
-    if (
-      apiMode === 'players' &&
-      !effectiveDesc.trim() &&
-      !Object.values(targetPhase.playerInstructions).some((v) => v.trim().length > 0)
-    ) {
-      setGenError('Enter an instruction for at least one player (or add a phase cue).');
-      return;
-    }
-
-    const prevStep = getPreviousStepForPhase(idxToBuild);
-    setGenerating(true);
-    setIsPlaying(false);
-    setPlayTime(0);
-
-    try {
-      const response = await fetch('/api/plays/generate-phase', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          formation: effectiveConfig.formation,
-          zone: effectiveConfig.zone,
-          lineoutOrder: phase === 'lineout' ? lineoutOrder : undefined,
-          phaseNumber: idxToBuild + 1,
-          mode: apiMode,
-          description: effectiveDesc,
-          playerInstructions: targetPhase.playerInstructions,
-          autoFillUnmentioned: targetPhase.autoFillUnmentioned,
-          previousStep: {
-            players: prevStep.players,
-            ball: prevStep.ball,
-            label: prevStep.label,
-            ballTransfer: prevStep.ballTransfer,
-          },
-        }),
-      });
-
-      const rawText = await response.text();
-      let data: {
-        steps?: PlayStep[];
-        rationale?: string;
-        corrections?: string[];
-        error?: string;
-      } = {};
-      try {
-        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
-      } catch {
-        throw new Error(
-          response.status >= 500
-            ? 'The server took too long or returned an invalid response. Please try again in a moment.'
-            : 'Unexpected response from the server. Hard-refresh this page and try again.',
-        );
-      }
-
-      if (!response.ok || !Array.isArray(data.steps) || data.steps.length === 0) {
-        throw new Error(data.error || 'Could not generate this phase.');
-      }
-
-      const generated = data.steps;
-      setPhases((prev) =>
-        prev.map((ph, idx) =>
-          idx === idxToBuild
-            ? {
-                ...ph,
-                description: effectiveDesc,
-                steps: generated,
-                rationale: data.rationale ?? '',
-                corrections: Array.isArray(data.corrections) ? data.corrections : [],
-              }
-            : ph,
-        ),
-      );
-
-      const firstBeatFlatIdx = getFlatStartIdxForPhase(idxToBuild);
-      setActiveFlatStepIdx(firstBeatFlatIdx + generated.length - 1);
-      notify(
-        `Phase ${idxToBuild + 1} generated (${generated.length} beat${
-          generated.length === 1 ? '' : 's'
-        })`,
-      );
-    } catch (err) {
-      setGenError(err instanceof Error ? err.message : 'Phase generation failed.');
-    } finally {
-      setGenerating(false);
-    }
   };
 
   const handleStartVoiceRecording = () => {
-    if (isRecordingVoice || generating) return;
+    if (isRecordingVoice) return;
     setGenError(null);
 
     const SpeechRecognitionCtor = getSpeechRecognitionCtor();
@@ -1029,7 +929,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
             notify(`Phase ${targetIdx + 1} voice note ready`);
           }
           if (autoBuildRef.current && (hasNewSpeech || manualStopRef.current)) {
-            handleBuildLocalPhase(captured, targetIdx);
+            handleSaveManualPhase(captured, targetIdx);
           }
         }
       };
@@ -1094,7 +994,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     const newPhase = createEmptyPhase(nextIdx + 1);
     if (preferredMode) {
       newPhase.mode = preferredMode;
-      newPhase.autoFillUnmentioned = preferredMode !== 'players';
     }
     setPhases((prev) => [...prev, newPhase]);
     setActivePhaseIdx(nextIdx);
@@ -1192,10 +1091,11 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       play.steps.length > 1
         ? play.steps.slice(1).map((s, idx) => ({
             id: `open-ph-${idx}-${Date.now()}`,
-            mode: 'text',
-            description: s.label,
-            playerInstructions: {},
-            autoFillUnmentioned: true,
+            mode: (s.playerNotes && Object.keys(s.playerNotes).length > 0 && !s.notes
+              ? 'players'
+              : 'text') as 'text' | 'voice' | 'players',
+            description: s.notes ?? s.label,
+            playerInstructions: s.playerNotes ? { ...s.playerNotes } : {},
             steps: [
               {
                 ...s,
@@ -1212,8 +1112,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 ),
               },
             ],
-            rationale: '',
-            corrections: [],
           }))
         : [createEmptyPhase(1)];
     setPhases(nextPhases);
@@ -1988,15 +1886,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 >
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSyncSupport}
-                  title="Sync off-the-ball cleaners, #9, pods & backfield around the ball"
-                  className="h-8 px-2 rounded-lg text-[11px] font-semibold border bg-[#EBF4FE] hover:bg-[#DBEAFE] text-[#1558B0] border-[#9EC8F8] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  <span>Sync</span>
-                </button>
                 {tool === 'arrow' && (
                   <>
                     {DRAW_COLORS.map((c) => (
@@ -2139,7 +2028,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         updateActivePhase((ph) => ({
                           ...ph,
                           mode: 'text',
-                          autoFillUnmentioned: true,
                         }));
                       }}
                       className={`h-8 px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
@@ -2156,7 +2044,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         updateActivePhase((ph) => ({
                           ...ph,
                           mode: 'voice',
-                          autoFillUnmentioned: true,
                         }))
                       }
                       className={`h-8 px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
@@ -2175,7 +2062,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         updateActivePhase((ph) => ({
                           ...ph,
                           mode: 'players',
-                          autoFillUnmentioned: false,
                         }));
                       }}
                       className={`h-8 px-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
@@ -2254,7 +2140,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                               className="flex-1 min-h-11 px-3 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
                             >
                               <Square className="w-3.5 h-3.5 fill-current" />
-                              <span>{autoBuildAfterVoice ? 'Stop & Build' : 'Stop Listening'}</span>
+                              <span>{autoBuildAfterVoice ? 'Stop & Add Phase' : 'Stop Listening'}</span>
                             </button>
                             <button
                               type="button"
@@ -2267,9 +2153,8 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         ) : (
                           <button
                             type="button"
-                            disabled={generating}
                             onClick={handleStartVoiceRecording}
-                            className="w-full min-h-11 px-3 rounded-xl bg-[#EBF4FE] hover:bg-[#DBEAFE] border border-[#62A9F1] disabled:opacity-55 text-[#0F172A] text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                            className="w-full min-h-11 px-3 rounded-xl bg-[#EBF4FE] hover:bg-[#DBEAFE] border border-[#62A9F1] text-[#0F172A] text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
                           >
                             <Mic className="w-4 h-4 text-[#1A6FC4]" />
                             <span>
@@ -2310,7 +2195,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                             onChange={(e) => setAutoBuildAfterVoice(e.target.checked)}
                             className="accent-[#1A6FC4]"
                           />
-                          <span>Auto-build when I stop</span>
+                          <span>Auto-apply when I stop</span>
                         </label>
                         {activePhase.description.trim().length > 0 && (
                           <div className="flex items-center gap-1 p-0.5 rounded-lg bg-white border border-[#E2E8F0]">
@@ -2378,10 +2263,10 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                       className="h-9 px-2.5 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8]"
                     />
                     <p className="text-[11px] text-[#64748B]">
-                      Leave any jersey blank to keep that player{' '}
-                      <strong>{activePhase.autoFillUnmentioned ? 'in auto support' : 'static'}</strong>.
+                      Write each player’s role or cue for this phase. Leave blank if no specific note
+                      is needed.
                     </p>
-                    <div className="flex flex-col gap-1.5 max-h-[260px] overflow-y-auto pr-1">
+                    <div className="flex flex-col gap-1.5 max-h-[280px] overflow-y-auto pr-1">
                       {Array.from({ length: 15 }, (_, idx) => idx + 1).map((jersey) => (
                         <div key={jersey} className="flex items-center gap-2">
                           <span
@@ -2402,9 +2287,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                                 },
                               }))
                             }
-                            placeholder={`${POSITION_NAMES[jersey]} — leave blank for ${
-                              activePhase.autoFillUnmentioned ? 'support' : 'static'
-                            }`}
+                            placeholder={`${POSITION_NAMES[jersey]} — optional note`}
                             aria-label={`Player ${jersey} instruction`}
                             className="flex-1 h-8 px-2.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] focus:bg-white focus:border-[#1A6FC4] focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8]"
                           />
@@ -2414,133 +2297,55 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   </div>
                 )}
 
-                {/* Quick Rugby Action & Shape Controls (Zero AI / Instant) */}
+                {/* Manual Phase Action Button */}
                 <div className="flex flex-col gap-2 pt-0.5">
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
-                      Quick Action
-                    </span>
-                    <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                      {PHASE_ACTION_PRESETS.map((preset) => {
-                        const selected = (activePhase.actionPreset ?? 'auto') === preset.value;
-                        return (
-                          <button
-                            key={preset.value}
-                            type="button"
-                            onClick={() =>
-                              updateActivePhase((ph) => ({
-                                ...ph,
-                                actionPreset: preset.value,
-                              }))
-                            }
-                            className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                              selected
-                                ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
-                                : 'bg-white text-[#475569] border-[#E2E8F0] hover:border-[#9EC8F8]'
-                            }`}
-                          >
-                            {preset.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="flex flex-col gap-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
-                      <span>Attack Shape</span>
-                      <select
-                        value={activePhase.attackShape ?? '1-3-3-1'}
-                        onChange={(e) =>
-                          updateActivePhase((ph) => ({
-                            ...ph,
-                            attackShape: e.target.value as AttackShape,
-                          }))
-                        }
-                        className="h-8 px-2 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] text-xs font-semibold normal-case tracking-normal text-[#0F172A] focus:bg-white focus:border-[#1A6FC4] focus:outline-none"
-                      >
-                        {ATTACK_SHAPE_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="flex flex-col gap-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#64748B]">
-                      <span>Off-Ball Support</span>
-                      <select
-                        value={activePhase.supportFocus ?? 'fold_corner'}
-                        onChange={(e) =>
-                          updateActivePhase((ph) => ({
-                            ...ph,
-                            supportFocus: e.target.value as SupportFocus,
-                          }))
-                        }
-                        className="h-8 px-2 rounded-lg bg-[#F8FAFC] border border-[#CBD5E1] text-xs font-semibold normal-case tracking-normal text-[#0F172A] focus:bg-white focus:border-[#1A6FC4] focus:outline-none"
-                      >
-                        {SUPPORT_FOCUS_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                </div>
-
-                {/* Auto-fill Toggle */}
-                <label className="flex items-start gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={activePhase.autoFillUnmentioned}
-                    onChange={(e) =>
-                      updateActivePhase((ph) => ({
-                        ...ph,
-                        autoFillUnmentioned: e.target.checked,
-                      }))
-                    }
-                    className="mt-0.5 accent-[#1A6FC4]"
-                  />
-                  <span className="text-[11px] text-[#475569] leading-snug">
-                    <strong className="text-[#0F172A]">Auto-position unmentioned players</strong>{' '}
-                    into rugby-logical support. Turn off to keep blank/unmentioned players static.
-                  </span>
-                </label>
-
-                {/* Primary Instant Build CTA + Optional AI Refine */}
-                <div className="flex flex-col gap-2">
                   <button
                     type="button"
-                    disabled={generating || isRecordingVoice}
-                    onClick={() => handleBuildLocalPhase()}
+                    disabled={isRecordingVoice}
+                    onClick={() => handleSaveManualPhase()}
                     className="w-full h-10 rounded-xl bg-[#181818] hover:bg-[#0D0D0D] disabled:opacity-60 text-white text-xs font-display font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
                   >
-                    <Users className="w-4 h-4 text-[#62A9F1]" />
-                    <span>
-                      {activePhase.steps.length > 0
-                        ? `Rebuild Phase ${activePhaseIdx + 1}`
-                        : `Build Phase ${activePhaseIdx + 1}`}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={generating || isRecordingVoice}
-                    onClick={() => void handleRefineWithAI()}
-                    className="w-full h-8 rounded-xl bg-white hover:bg-[#F8FAFC] border border-[#CBD5E1] disabled:opacity-55 text-[#475569] hover:text-[#0F172A] text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                  >
-                    {generating ? (
+                    {activePhase.steps.length > 0 ? (
                       <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1A6FC4]" />
-                        <span>Refining with AI…</span>
+                        <Check className="w-4 h-4 text-[#62A9F1]" />
+                        <span>Apply Instructions to Phase {activePhaseIdx + 1}</span>
                       </>
                     ) : (
                       <>
-                        <Wand2 className="w-3.5 h-3.5 text-[#1A6FC4]" />
-                        <span>Refine with AI (optional)</span>
+                        <Plus className="w-4 h-4 text-[#62A9F1]" />
+                        <span>
+                          {activePhase.description.trim().length > 0 ||
+                          Object.values(activePhase.playerInstructions).some(
+                            (v) => v.trim().length > 0,
+                          )
+                            ? `Apply & Add Phase ${activePhaseIdx + 1}`
+                            : `Add Phase ${activePhaseIdx + 1} to Pitch`}
+                        </span>
                       </>
                     )}
                   </button>
+
+                  {activePhase.lastSummary && (
+                    <div className="px-3 py-2 rounded-xl bg-[#EBF4FE] border border-[#BFDBFE] text-[11px] text-[#1E3A5F] leading-snug">
+                      {activePhase.lastSummary}
+                    </div>
+                  )}
+
+                  {activePhase.lastWarning && (
+                    <div className="px-3 py-2 rounded-xl bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] leading-snug">
+                      {activePhase.lastWarning}
+                    </div>
+                  )}
+
+                  {!activePhase.lastSummary && (
+                    <p className="px-3 py-2 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] text-[11px] text-[#475569] leading-snug">
+                      Only players you name move (with flat/backward passes, straight lineout throws,
+                      and real ruck cleanouts + <strong className="text-[#0F172A]">#9</strong>{' '}
+                      reload). Fine-tune anytime with <strong className="text-[#0F172A]">Drag</strong>,{' '}
+                      <strong className="text-[#0F172A]">Link</strong>, or{' '}
+                      <strong className="text-[#0F172A]">Arrows</strong>.
+                    </p>
+                  )}
 
                   {activePhase.mode === 'voice' && activePhase.steps.length > 0 && (
                     <button
@@ -2561,21 +2366,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   >
                     {genError}
                   </p>
-                )}
-
-                {activePhase.rationale && (
-                  <div className="px-3 py-2 rounded-xl bg-[#EBF4FE] border border-[#BFDBFE] text-[11px] text-[#1E3A5F] leading-relaxed">
-                    <strong className="text-[#1558B0]">Rugby Logic: </strong>
-                    {activePhase.rationale}
-                  </div>
-                )}
-
-                {activePhase.corrections.length > 0 && (
-                  <div className="px-3 py-2 rounded-xl bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] flex flex-col gap-1">
-                    {activePhase.corrections.map((c, i) => (
-                      <span key={i}>{c}</span>
-                    ))}
-                  </div>
                 )}
 
                 {/* Overall Coaching Notes */}
@@ -2611,8 +2401,8 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   No designed plays saved yet
                 </p>
                 <p className="text-xs text-[#64748B] max-w-sm">
-                  Set up your canvas in Step 1, describe each phase in plain rugby language, and save
-                  it here to load onto the live board anytime.
+                  Set up your canvas in Step 1, add your own phase notes via text or voice, drag
+                  players into place, and save it here to load onto the live board anytime.
                 </p>
                 <button
                   type="button"

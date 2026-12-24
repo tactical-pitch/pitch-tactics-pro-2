@@ -361,15 +361,22 @@ export function evaluatePlayAtTime(
       const endX = toPlayer ? clampPitchX(toPlayer.x + endOff.dx) : toStep.ball.x;
       const endY = toPlayer ? clampPitchY(toPlayer.y + endOff.dy) : toStep.ball.y;
 
-      const flightU = transfer.kind === 'kick' ? u : easeInOutCubic(u);
+      const isCrispAir = transfer.kind === 'pass' || transfer.kind === 'throw';
+      const launchU = isCrispAir ? 0.1 : 0.01;
+      const catchU = isCrispAir ? 0.78 : 0.99;
+      const localAirU = isCrispAir
+        ? Math.max(0, Math.min(1, (u - launchU) / (catchU - launchU)))
+        : u;
+      const flightU = transfer.kind === 'kick' ? u : easeInOutCubic(localAirU);
       const peak = transfer.peakZ > 0 ? transfer.peakZ : DEFAULT_TRANSFER_PEAK_Z[transfer.kind];
 
-      if (u <= 0.01 && fromPlayer) {
-        ballX = startX;
-        ballY = startY;
+      if (u <= launchU && fromPlayer) {
+        const fromOff = getCarrierBallOffset(fromPlayer.team);
+        ballX = clampPitchX(fromPlayer.x + fromOff.dx);
+        ballY = clampPitchY(fromPlayer.y + fromOff.dy);
         ballZ = 0;
         carrierId = fromPlayer.id;
-      } else if (u >= 0.99) {
+      } else if (u >= catchU) {
         ballX = endX;
         ballY = endY;
         ballZ = 0;
@@ -377,7 +384,7 @@ export function evaluatePlayAtTime(
       } else {
         ballX = startX + (endX - startX) * flightU;
         ballY = startY + (endY - startY) * flightU;
-        ballZ = 4 * peak * u * (1 - u);
+        ballZ = 4 * peak * localAirU * (1 - localAirU);
         carrierId = null;
       }
     }
@@ -803,6 +810,25 @@ export function sanitizeTacticalPlay(raw: unknown): TacticalPlay | null {
           .filter((d): d is TelestratorDrawing => d !== null)
       : [];
 
+    let playerNotes: Record<string, string> | undefined;
+    if (s.playerNotes && typeof s.playerNotes === 'object' && !Array.isArray(s.playerNotes)) {
+      const entries: Record<string, string> = {};
+      for (const [key, val] of Object.entries(s.playerNotes as Record<string, unknown>)) {
+        const jerseyNum = Math.round(Number(key));
+        if (jerseyNum >= 1 && jerseyNum <= 15 && typeof val === 'string' && val.trim().length > 0) {
+          entries[String(jerseyNum)] = val.trim().slice(0, 200);
+        }
+      }
+      if (Object.keys(entries).length > 0) {
+        playerNotes = entries;
+      }
+    }
+
+    const stepNotes =
+      typeof s.notes === 'string' && s.notes.trim().length > 0
+        ? s.notes.trim().slice(0, 600)
+        : undefined;
+
     steps.push({
       id: typeof s.id === 'string' ? s.id : `step-${i}`,
       label: typeof s.label === 'string' ? s.label.slice(0, 80) : `Step ${i + 1}`,
@@ -813,6 +839,8 @@ export function sanitizeTacticalPlay(raw: unknown): TacticalPlay | null {
       ball,
       ballTransfer,
       drawings,
+      ...(stepNotes ? { notes: stepNotes } : {}),
+      ...(playerNotes ? { playerNotes } : {}),
     });
   }
 
