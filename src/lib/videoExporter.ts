@@ -13,6 +13,8 @@ function pickSupportedVideoMimeType(): { mimeType: string; ext: 'mp4' | 'webm' }
   }
   const candidates: Array<{ mimeType: string; ext: 'mp4' | 'webm' }> = [
     { mimeType: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+    { mimeType: 'video/mp4;codecs=avc1.42001f', ext: 'mp4' },
+    { mimeType: 'video/mp4;codecs=avc1', ext: 'mp4' },
     { mimeType: 'video/mp4', ext: 'mp4' },
     { mimeType: 'video/webm;codecs=vp9', ext: 'webm' },
     { mimeType: 'video/webm;codecs=vp8', ext: 'webm' },
@@ -24,6 +26,21 @@ function pickSupportedVideoMimeType(): { mimeType: string; ext: 'mp4' | 'webm' }
     }
   }
   return { mimeType: '', ext: 'webm' };
+}
+
+function createSafeRecorder(stream: MediaStream, mimeType: string): MediaRecorder {
+  if (mimeType) {
+    try {
+      return new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 3_500_000 });
+    } catch {
+      try {
+        return new MediaRecorder(stream, { mimeType });
+      } catch {
+        // Fall through to browser default encoder
+      }
+    }
+  }
+  return new MediaRecorder(stream);
 }
 
 function slugify(name: string): string {
@@ -48,6 +65,7 @@ export interface ExportVideoResult {
   filename: string;
   mimeType: string;
   blob: Blob;
+  format: 'mp4' | 'webm';
 }
 
 export async function exportPlayToVideo(opts: ExportVideoOptions): Promise<ExportVideoResult> {
@@ -72,9 +90,7 @@ export async function exportPlayToVideo(opts: ExportVideoOptions): Promise<Expor
 
   const { mimeType, ext } = pickSupportedVideoMimeType();
   const stream = captureStream.call(canvas, 30);
-  const recorder = mimeType
-    ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 3_500_000 })
-    : new MediaRecorder(stream);
+  const recorder = createSafeRecorder(stream, mimeType);
 
   const chunks: BlobPart[] = [];
   recorder.ondataavailable = (ev) => {
@@ -172,17 +188,19 @@ export async function exportPlayToVideo(opts: ExportVideoOptions): Promise<Expor
   });
 
   const blob = await stopPromise;
-  const filename = `${slugify(opts.play.name)}.${ext}`;
+  const resolvedExt: 'mp4' | 'webm' = blob.type.includes('mp4') ? 'mp4' : ext;
+  const filename = `${slugify(opts.play.name)}.${resolvedExt}`;
 
-  // Trigger instant download
+  // Trigger download (keep object URL alive for 60s so slower Android/Huawei download managers finish cleanly)
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 
-  return { filename, mimeType: blob.type, blob };
+  return { filename, mimeType: blob.type, blob, format: resolvedExt };
 }

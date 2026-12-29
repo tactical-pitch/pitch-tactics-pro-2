@@ -781,11 +781,11 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
 
   const activePhase = phases[activePhaseIdx] ?? phases[0];
 
-  const notify = (text: string) => {
+  const notify = (text: string, durationMs = 2800) => {
     setStatusNotice(text);
     window.setTimeout(() => {
       setStatusNotice((curr) => (curr === text ? null : curr));
-    }, 2800);
+    }, durationMs);
   };
 
   const pushDesignerHistory = () => {
@@ -1710,14 +1710,32 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     setExporting(true);
     setExportPct(0);
     try {
+      let playToExport = currentPlay;
+      if (
+        voiceParsedPlay &&
+        voiceParsedPlay.phases.length > 0 &&
+        currentPlay.steps.length <= 1
+      ) {
+        const compiled = compileVoicePlayToSteps(voiceParsedPlay, startingStep);
+        if (compiled.length > 0) {
+          playToExport = {
+            ...currentPlay,
+            steps: [startingStep, ...compiled],
+          };
+        }
+      }
       const res = await exportPlayToVideo({
-        play: currentPlay,
+        play: playToExport,
         speed,
         onProgress: (pct) => setExportPct(pct),
       });
-      notify(`Downloaded ${res.filename}`);
+      const where =
+        res.format === 'webm'
+          ? 'Find it in Files → Internal storage → Download (or Download → Browser on Huawei). Tip: .webm won’t appear in Gallery.'
+          : 'Find it in Files → Internal storage → Download (or Gallery / Downloads).';
+      notify(`Saved ${res.filename}. ${where}`, 7500);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Video export failed.');
+      notify(err instanceof Error ? err.message : 'Video export failed.', 4500);
     } finally {
       setExporting(false);
       setExportPct(0);
