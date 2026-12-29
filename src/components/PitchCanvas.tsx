@@ -239,23 +239,40 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
       ctx.setLineDash([]);
 
-      // Subtle pitch distance markers along top touchline
+      // Clear pitch distance markers along top touchline
       if (!compactRef.current) {
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.52)';
-        ctx.font = `700 ${Math.max(9, Math.round(w * 0.009))}px "JetBrains Mono", monospace`;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+        ctx.font = `700 ${Math.max(9, Math.round(w * 0.0088))}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
         const labels: Array<[number, string]> = [
-          [PITCH_BOUNDS.TRY_LEFT, 'TRY'],
-          [PITCH_BOUNDS.TWENTY_TWO_LEFT, '22'],
+          [PITCH_BOUNDS.TRY_LEFT, 'OWN TRY'],
+          [PITCH_BOUNDS.FIVE_M_LEFT, '5'],
+          [PITCH_BOUNDS.TWENTY_TWO_LEFT, 'OWN 22'],
           [PITCH_BOUNDS.TEN_M_LEFT, '10'],
           [PITCH_BOUNDS.HALFWAY, '50'],
           [PITCH_BOUNDS.TEN_M_RIGHT, '10'],
-          [PITCH_BOUNDS.TWENTY_TWO_RIGHT, '22'],
-          [PITCH_BOUNDS.TRY_RIGHT, 'TRY'],
+          [PITCH_BOUNDS.TWENTY_TWO_RIGHT, 'OPP 22'],
+          [PITCH_BOUNDS.FIVE_M_RIGHT, '5'],
+          [PITCH_BOUNDS.TRY_RIGHT, 'OPP TRY'],
         ];
         for (const [lx, text] of labels) {
           ctx.fillText(text, lx * w, topY - Math.max(3, h * 0.008));
+        }
+      } else if (w >= 240) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+        ctx.font = `700 ${Math.max(7.5, Math.round(w * 0.02))}px "JetBrains Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        const shortLabels: Array<[number, string]> = [
+          [PITCH_BOUNDS.TRY_LEFT, 'TRY'],
+          [PITCH_BOUNDS.TWENTY_TWO_LEFT, '22'],
+          [PITCH_BOUNDS.HALFWAY, '50'],
+          [PITCH_BOUNDS.TWENTY_TWO_RIGHT, '22'],
+          [PITCH_BOUNDS.TRY_RIGHT, 'TRY'],
+        ];
+        for (const [lx, text] of shortLabels) {
+          ctx.fillText(text, lx * w, topY - Math.max(2, h * 0.008));
         }
       }
 

@@ -1,3 +1,4 @@
+import { findPitchLineByText } from './pitchMemoryBank';
 import { clampPitchX, clampPitchY, DEFAULT_TRANSFER_PEAK_Z } from './plays';
 import {
   PITCH_BOUNDS,
@@ -831,7 +832,8 @@ export function applyManualPhaseInstructions(
     let useCorner = false;
     const notes: string[] = [];
 
-    // 1. Named pitch lines / 15m vacuum channel
+    // 1. Named pitch lines / 15m vacuum channel (backed by canonical pitchMemoryBank)
+    const matchedBankLine = findPitchLineByText(normText);
     if (/\b__OUTSIDE15__\b/.test(normText) || /\b__INSIDE15__\b/.test(normText)) {
       const wantOutside = /\b__OUTSIDE15__\b/.test(normText);
       ny = tram15Y(currentBall.y, wantOutside);
@@ -842,28 +844,19 @@ export function applyManualPhaseInstructions(
         ny = p.y <= 0.5 ? PITCH_BOUNDS.TRAM_TOP_15 : PITCH_BOUNDS.TRAM_BOTTOM_15;
         moved = true;
         notes.push('to 15m line');
-      } else if (explicitMeters === 5) {
-        if (/\bown\b/i.test(normText)) nx = PITCH_BOUNDS.FIVE_M_LEFT;
-        else if (/\bopp|try|attack/i.test(normText)) nx = PITCH_BOUNDS.FIVE_M_RIGHT;
-        else ny = p.y <= 0.5 ? PITCH_BOUNDS.TRAM_TOP_5 : PITCH_BOUNDS.TRAM_BOTTOM_5;
+      } else if (explicitMeters === 5 && !/\bown|opp|try|attack|their|our\b/i.test(normText)) {
+        ny = p.y <= 0.5 ? PITCH_BOUNDS.TRAM_TOP_5 : PITCH_BOUNDS.TRAM_BOTTOM_5;
         moved = true;
         notes.push('to 5m line');
+      } else if (matchedBankLine) {
+        nx = matchedBankLine.normX;
+        moved = true;
+        notes.push(`to ${matchedBankLine.shortLabel}`);
       }
-    }
-    if (/\b__LINE22__\b/.test(normText)) {
-      nx = /\bown\b/i.test(normText) ? PITCH_BOUNDS.TWENTY_TWO_LEFT : PITCH_BOUNDS.TWENTY_TWO_RIGHT;
+    } else if (matchedBankLine) {
+      nx = matchedBankLine.normX;
       moved = true;
-      notes.push('to 22m');
-    }
-    if (/\b__HALFWAY__\b/.test(normText)) {
-      nx = PITCH_BOUNDS.HALFWAY;
-      moved = true;
-      notes.push('to halfway');
-    }
-    if (/\b(?:try\s*line|goal\s*line|over\s+the\s+line|scores?(?:\s+a\s+try)?)\b/i.test(normText)) {
-      nx = PITCH_BOUNDS.TRY_RIGHT;
-      moved = true;
-      notes.push('try line');
+      notes.push(`to ${matchedBankLine.shortLabel}`);
     }
 
     // 2. Relative to another jersey

@@ -45,6 +45,10 @@ import {
   type GamePhase,
   type MatchState,
 } from './rugbySpatialEngine';
+import {
+  getPitchLocationContext,
+  type PitchLocationContext,
+} from './pitchMemoryBank';
 import type { RugbyAction, RuckAnchor, VoiceParsedPlay } from './rugbyVoiceParser';
 
 export type DroneDefenceMode = 'off' | 'hold' | 'drift' | 'rush' | 'blitz';
@@ -240,6 +244,8 @@ export interface DroneEvaluatedFrame {
   gamePhase?: GamePhase;
   possession?: 'A' | 'B';
   gainlineX?: number;
+  ballLocation?: PitchLocationContext;
+  gainlineLocation?: PitchLocationContext;
   players: DronePlayerFrame[];
   defenders: DronePlayerFrame[];
   ball: DroneBallFrame;
@@ -2389,6 +2395,12 @@ export function evaluateDroneTimelineAtTime(
         ? `TURNOVER · ${spatialSnap.possession === 'B' ? 'Defence Counter' : 'Attack Regained'}`
         : activeCallout?.text ?? activePhase?.label ?? `${timeline.attackStructure} Spatial Sim`;
 
+  const ballLocation = getPitchLocationContext(ballX, ballY);
+  const gainlineLocation =
+    typeof spatialSnap?.gainlineX === 'number'
+      ? getPitchLocationContext(spatialSnap.gainlineX, ballY)
+      : undefined;
+
   return {
     timeSec,
     phaseNumber: activePhase?.phaseNumber ?? 1,
@@ -2396,6 +2408,8 @@ export function evaluateDroneTimelineAtTime(
     gamePhase: spatialSnap?.phase,
     possession: spatialSnap?.possession,
     gainlineX: spatialSnap?.gainlineX,
+    ballLocation,
+    gainlineLocation,
     players,
     defenders,
     ball: {

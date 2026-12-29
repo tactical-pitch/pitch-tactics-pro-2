@@ -11,7 +11,7 @@ import { useRoomSocket } from './hooks/useRoomSocket';
 import { useScreenCast } from './hooks/useScreenCast';
 import type { TeamSide, UserRole } from './shared/types';
 
-type PreviewLayoutMode = 'split' | 'tv' | 'controller';
+type PreviewLayoutMode = 'home' | 'split' | 'tv' | 'controller';
 
 function detectTouchMobileOrTablet(): boolean {
   if (typeof window === 'undefined') return false;
@@ -46,11 +46,14 @@ export default function App() {
   const [layoutMode, setLayoutMode] = useState<PreviewLayoutMode>(() => {
     if (urlView) return urlView;
     if (detectTouchMobileOrTablet()) return 'controller';
-    return 'split';
+    return 'home';
   });
 
   const [copiedLink, setCopiedLink] = useState(false);
   const [mobileHostMode, setMobileHostMode] = useState(false);
+  const [mobileShowJoin, setMobileShowJoin] = useState(
+    () => joinedViaQr || urlPin.length === 6 || urlView === 'controller',
+  );
   const [desktopCastModalOpen, setDesktopCastModalOpen] = useState(false);
   const [playDesignerOpen, setPlayDesignerOpen] = useState(false);
 
@@ -273,8 +276,98 @@ export default function App() {
             registerRtcHandler={registerRtcHandler}
             registerVoiceChunkHandler={registerVoiceChunkHandler}
           />
+        ) : !mobileShowJoin && !joinedViaQr && urlView !== 'controller' ? (
+          <div className="w-full h-full flex flex-col justify-between p-4 gap-4 overflow-y-auto bg-[#F8FAFC]">
+            <div className="flex items-center justify-between gap-2 shrink-0">
+              <div className="bg-[#181818] px-2.5 py-1.5 rounded-lg flex items-center shrink-0">
+                <img
+                  src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
+                  alt="Pitch Tactics"
+                  className="h-6 w-auto object-contain"
+                />
+              </div>
+              <FullScreenButton compact showInstallOption />
+            </div>
+
+            <div className="w-full max-w-md mx-auto my-auto flex flex-col gap-4 py-2">
+              <div className="text-center space-y-1.5">
+                <h1 className="font-display font-extrabold text-2xl tracking-tight text-[#0F172A]">
+                  What would you like to do?
+                </h1>
+                <p className="text-xs text-[#475569]">
+                  Pick a role to get started right away.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-3">
+                <button
+                  type="button"
+                  onClick={() => setPlayDesignerOpen(true)}
+                  className="w-full p-4 rounded-2xl bg-white border-2 border-[#62A9F1] active:bg-[#F0F7FF] shadow-[0_6px_18px_-10px_rgba(21,88,176,0.28)] flex items-center gap-3.5 text-left cursor-pointer"
+                >
+                  <div className="w-11 h-11 rounded-xl bg-[#EBF4FE] border border-[#BFDBFE] flex items-center justify-center shrink-0">
+                    <Wand2 className="w-5 h-5 text-[#1558B0]" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="font-display font-bold text-base text-[#0F172A]">Design a Play</h2>
+                    <p className="text-[11px] text-[#475569] leading-snug">
+                      Speak or tap moves and watch 15v15 flow. No PIN needed.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    enterFullscreen().catch(() => {});
+                    setMobileHostMode(true);
+                  }}
+                  className="w-full p-4 rounded-2xl bg-white border border-[#CBD5E1] active:bg-[#F8FAFC] shadow-[0_4px_12px_-8px_rgba(15,23,42,0.12)] flex items-center gap-3.5 text-left cursor-pointer"
+                >
+                  <div className="w-11 h-11 rounded-xl bg-[#F1F5F9] border border-[#E2E8F0] flex items-center justify-center shrink-0">
+                    <Monitor className="w-5 h-5 text-[#0F172A]" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="font-display font-bold text-base text-[#0F172A]">Host on TV</h2>
+                    <p className="text-[11px] text-[#475569] leading-snug">
+                      Launch a live pitch room with PIN &amp; QR code.
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMobileShowJoin(true)}
+                  className="w-full p-4 rounded-2xl bg-white border border-[#CBD5E1] active:bg-[#F8FAFC] shadow-[0_4px_12px_-8px_rgba(15,23,42,0.12)] flex items-center gap-3.5 text-left cursor-pointer"
+                >
+                  <div className="w-11 h-11 rounded-xl bg-[#F1F5F9] border border-[#E2E8F0] flex items-center justify-center shrink-0">
+                    <Smartphone className="w-5 h-5 text-[#0F172A]" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="font-display font-bold text-base text-[#0F172A]">Join as Player</h2>
+                    <p className="text-[11px] text-[#475569] leading-snug">
+                      Enter your squad PIN, pick your jersey, and play live.
+                    </p>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div className="h-2 shrink-0" />
+          </div>
         ) : (
-          <div className="w-full h-full flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
+          <div className="w-full h-full flex flex-col items-center justify-center p-2 sm:p-4 overflow-y-auto gap-2">
+            {!joinedViaQr && urlView !== 'controller' && (
+              <div className="w-full max-w-2xl flex items-center justify-start shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMobileShowJoin(false)}
+                  className="h-8 px-2.5 rounded-lg bg-white border border-[#CBD5E1] text-xs font-semibold text-[#475569] cursor-pointer"
+                >
+                  ← Back to Start
+                </button>
+              </div>
+            )}
             <JoinModal
               initialPin={activePin}
               errorMessage={controllerSocket.errorMessage}
@@ -326,15 +419,14 @@ export default function App() {
         >
           <button
             type="button"
-            onClick={() => setLayoutMode('split')}
+            onClick={() => setLayoutMode('home')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-              layoutMode === 'split'
+              layoutMode === 'home'
                 ? 'bg-white text-[#0F172A] shadow-[0_1px_3px_rgba(15,23,42,0.1)]'
                 : 'text-[#475569] hover:text-[#0F172A]'
             }`}
           >
-            <SplitSquareVertical className={`w-3.5 h-3.5 ${layoutMode === 'split' ? 'text-[#1A6FC4]' : ''}`} />
-            Split Preview
+            Start
           </button>
           <button
             type="button"
@@ -346,7 +438,7 @@ export default function App() {
             }`}
           >
             <Monitor className={`w-3.5 h-3.5 ${layoutMode === 'tv' ? 'text-[#1A6FC4]' : ''}`} />
-            TV Only
+            Host TV
           </button>
           <button
             type="button"
@@ -358,7 +450,19 @@ export default function App() {
             }`}
           >
             <Smartphone className={`w-3.5 h-3.5 ${layoutMode === 'controller' ? 'text-[#1A6FC4]' : ''}`} />
-            Phone Controller Only
+            Phone Pad
+          </button>
+          <button
+            type="button"
+            onClick={() => setLayoutMode('split')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              layoutMode === 'split'
+                ? 'bg-white text-[#0F172A] shadow-[0_1px_3px_rgba(15,23,42,0.1)]'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            <SplitSquareVertical className={`w-3.5 h-3.5 ${layoutMode === 'split' ? 'text-[#1A6FC4]' : ''}`} />
+            Split Demo
           </button>
         </nav>
 
@@ -415,6 +519,86 @@ export default function App() {
 
       {/* Main Content Stage */}
       <main className="flex-1 flex flex-col items-center justify-start p-4 lg:p-6 gap-5 max-w-[1280px] w-full mx-auto">
+        {layoutMode === 'home' && (
+          <section className="w-full max-w-4xl mx-auto my-auto py-8 sm:py-12 flex flex-col items-center text-center gap-7">
+            <div className="space-y-2.5">
+              <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[#0F172A]">
+                What would you like to do?
+              </h1>
+              <p className="text-sm sm:text-base text-[#475569] max-w-xl mx-auto">
+                Sketch multi-phase plays with voice or tap, display a live 15v15 board on TV, or let players join from their phones.
+              </p>
+            </div>
+
+            <div className="w-full grid grid-cols-1 md:grid-cols-3 gap-4 text-left">
+              <button
+                type="button"
+                onClick={() => setPlayDesignerOpen(true)}
+                className="group p-6 rounded-2xl bg-white border-2 border-[#62A9F1] hover:bg-[#F0F7FF] shadow-[0_6px_20px_-10px_rgba(21,88,176,0.28)] flex flex-col gap-3 cursor-pointer transition-all"
+              >
+                <div className="w-11 h-11 rounded-xl bg-[#EBF4FE] border border-[#BFDBFE] flex items-center justify-center">
+                  <Wand2 className="w-5 h-5 text-[#1558B0]" />
+                </div>
+                <div>
+                  <h2 className="font-display font-bold text-lg text-[#0F172A]">Design a Play</h2>
+                  <p className="text-xs text-[#475569] mt-1 leading-relaxed">
+                    Start from a scrum or lineout, speak or tap moves, and watch realistic 15v15 motion instantly. No PIN needed.
+                  </p>
+                </div>
+                <span className="mt-auto pt-2 text-xs font-bold text-[#1558B0] group-hover:translate-x-0.5 transition-transform">
+                  Open Play Designer →
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLayoutMode('tv')}
+                className="group p-6 rounded-2xl bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC] shadow-[0_4px_14px_-8px_rgba(15,23,42,0.12)] flex flex-col gap-3 cursor-pointer transition-all"
+              >
+                <div className="w-11 h-11 rounded-xl bg-[#F1F5F9] border border-[#E2E8F0] flex items-center justify-center">
+                  <Monitor className="w-5 h-5 text-[#0F172A]" />
+                </div>
+                <div>
+                  <h2 className="font-display font-bold text-lg text-[#0F172A]">Host on TV</h2>
+                  <p className="text-xs text-[#475569] mt-1 leading-relaxed">
+                    Show a clean full-screen pitch for team huddles and cast live plays with a join PIN & QR code.
+                  </p>
+                </div>
+                <span className="mt-auto pt-2 text-xs font-bold text-[#334155] group-hover:text-[#1558B0]">
+                  Launch TV Board →
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setLayoutMode('controller')}
+                className="group p-6 rounded-2xl bg-white border border-[#CBD5E1] hover:border-[#62A9F1] hover:bg-[#F8FAFC] shadow-[0_4px_14px_-8px_rgba(15,23,42,0.12)] flex flex-col gap-3 cursor-pointer transition-all"
+              >
+                <div className="w-11 h-11 rounded-xl bg-[#F1F5F9] border border-[#E2E8F0] flex items-center justify-center">
+                  <Smartphone className="w-5 h-5 text-[#0F172A]" />
+                </div>
+                <div>
+                  <h2 className="font-display font-bold text-lg text-[#0F172A]">Join as Player</h2>
+                  <p className="text-xs text-[#475569] mt-1 leading-relaxed">
+                    Enter your squad PIN, pick your jersey, and run live plays together with pass, kick & voice comms.
+                  </p>
+                </div>
+                <span className="mt-auto pt-2 text-xs font-bold text-[#334155] group-hover:text-[#1558B0]">
+                  Open Controller →
+                </span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setLayoutMode('split')}
+              className="text-xs font-semibold text-[#64748B] hover:text-[#1558B0] underline underline-offset-4 cursor-pointer"
+            >
+              Or preview TV + Phone side by side (Split Demo)
+            </button>
+          </section>
+        )}
+
         {/* TOP: 16:9 Horizontal TV Broadcast Pitch (Zero Coach Tools!) */}
         {(layoutMode === 'split' || layoutMode === 'tv') && (
           <section

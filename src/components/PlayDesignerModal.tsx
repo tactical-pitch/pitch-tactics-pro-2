@@ -3,8 +3,10 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  BookOpen,
   Check,
   Download,
+  Edit3,
   Hand,
   Link2,
   Mic,
@@ -12,8 +14,11 @@ import {
   Play,
   Plus,
   Radio,
+  Redo2,
   RotateCcw,
   Save,
+  SlidersHorizontal,
+  Sparkles,
   Square,
   Trash2,
   Undo2,
@@ -46,6 +51,10 @@ import {
   formatDynamicRoleShort,
   type AttackStructure,
 } from '../shared/rugbySpatialEngine';
+import {
+  DESIGNER_MEMORY_BANK,
+  getPitchLocationContext,
+} from '../shared/pitchMemoryBank';
 import type { RuckTempoMode } from '../shared/rugbyPhysics';
 import {
   clampPitchX,
@@ -167,6 +176,198 @@ const POSITION_NAMES: Record<number, string> = {
 
 const TRANSFER_OPTIONS: BallTransferKind[] = ['pass', 'throw', 'kick', 'carry', 'ruck_recycle'];
 const DRAW_COLORS: DrawingColor[] = ['#FACC15', '#62A9F1', '#FFFFFF'];
+
+const DESIGNER_TOUR_KEY = 'cn_designer_tour_dismissed';
+
+interface DesignerSnapshot {
+  phases: PhaseDraft[];
+  voiceParsedPlay: VoiceParsedPlay | null;
+  startingStep: PlayStep;
+}
+
+const STARTER_TEMPLATES: Array<{
+  id: string;
+  label: string;
+  phase: PrimaryPhase;
+  zone: FieldZone;
+  side: FieldSide;
+  text: string;
+}> = [
+  {
+    id: 'scrum-unders',
+    label: 'Scrum Unders Strike',
+    phase: 'scrum',
+    zone: 'halfway',
+    side: 'middle',
+    text: 'Scrum in the middle, defenders drifting. 9 plays 10. 10 hits 12 running an unders line off 10, sets up a ruck in midfield with 6 and 8 cleaning.',
+  },
+  {
+    id: 'blindside-3phase',
+    label: '3-Phase Blindside Strike',
+    phase: 'scrum',
+    zone: 'opp22',
+    side: 'left',
+    text: 'Scrum on the left, defenders drift. 9 plays 10. 10 plays 12 short line and sets up a ruck in midfield with 6 and 8 cleaning. 4, 5 and 3 come around the corner, 5 carries into a ruck on the right. 10, 13 and 15 sweep blind, 9 passes behind his back to 10, 10 plays 15 wide on the blindside.',
+  },
+  {
+    id: 'exit-22m',
+    label: '22m Quick Exit',
+    phase: 'lineout',
+    zone: 'own22',
+    side: 'right',
+    text: 'Lineout inside own 22m, defenders blitz. 9 hits 6 on a crash ball with 7 and 4 cleaning to set a ruck. 9 box kicks deep down the right touchline.',
+  },
+];
+
+const QUICK_MOVE_CHIPS: Array<{ label: string; snippet: string }> = [
+  { label: '+ 9→10', snippet: '9 plays 10.' },
+  { label: '+ Unders', snippet: '10 hits 12 on an unders line.' },
+  { label: '+ Overs', snippet: '10 hits 13 on an overs line.' },
+  { label: '+ Switch', snippet: '12 switches with 13.' },
+  { label: '+ Dummy Behind', snippet: '10 passes behind 12 to 15.' },
+  { label: '+ Screen Pass', snippet: '10 throws a screen pass to 15.' },
+  { label: '+ Around Corner', snippet: '4, 5 and 3 come around the corner.' },
+  { label: '+ Ruck', snippet: 'Sets up a ruck with 6 and 8 cleaning.' },
+  { label: '+ Box Kick', snippet: '9 box kicks downfield.' },
+  { label: '+ Sweep Blind', snippet: '10, 13 and 15 sweep blind.' },
+];
+
+const RUGBY_SUGGESTION_ENTRIES: Array<{ misheard: RegExp; canonical: string }> = [
+  { misheard: /\bbox\s*cake\b/gi, canonical: 'box kick' },
+  { misheard: /\bgraber\b|\bgrabber\b/gi, canonical: 'grubber' },
+  { misheard: /\bscrum\s*off\b|\bscrum\s*halfs?\b/gi, canonical: 'scrumhalf' },
+  { misheard: /\bunderz\b|\bunder\s+lines?\b/gi, canonical: 'unders line' },
+  { misheard: /\boverz\b|\bover\s+lines?\b/gi, canonical: 'overs line' },
+  { misheard: /\bwrap\s+rap\b|\braps?\b/gi, canonical: 'wrap' },
+  { misheard: /\bwreck\b|\brawk\b|\brugs?\b/gi, canonical: 'ruck' },
+  { misheard: /\bblits\b|\bblitzes\b/gi, canonical: 'blitz' },
+  { misheard: /\bdrifft\b/gi, canonical: 'drift' },
+  { misheard: /\bswich\b|\bswitches\b/gi, canonical: 'switch' },
+  { misheard: /\bscisors\b/gi, canonical: 'scissors' },
+  { misheard: /\btipon\b/gi, canonical: 'tip on' },
+  { misheard: /\bpoppass\b/gi, canonical: 'pop pass' },
+  { misheard: /\bdumy\b/gi, canonical: 'dummy' },
+  { misheard: /\bscreenpass\b/gi, canonical: 'screen pass' },
+  { misheard: /\bcrosskick\b/gi, canonical: 'cross kick' },
+  { misheard: /\bfly\s*halfs?\b/gi, canonical: 'flyhalf' },
+  { misheard: /\bmid\s+feild\b|\bmidfeild\b/gi, canonical: 'midfield' },
+];
+
+const CANONICAL_RUGBY_WORDS = [
+  'unders',
+  'overs',
+  'switch',
+  'scissors',
+  'screen',
+  'dummy',
+  'drift',
+  'blitz',
+  'grubber',
+  'ruck',
+  'blindside',
+  'openside',
+  'sweep',
+  'corner',
+  'crash',
+  'clean',
+  'scrum',
+  'lineout',
+  'midfield',
+];
+
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      dp[i][j] =
+        a[i - 1] === b[j - 1]
+          ? dp[i - 1][j - 1]
+          : 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+    }
+  }
+  return dp[m][n];
+}
+
+function findRugbySuggestions(text: string): Array<{ wrong: string; suggestion: string }> {
+  if (!text.trim()) return [];
+  const found: Array<{ wrong: string; suggestion: string }> = [];
+  const seen = new Set<string>();
+
+  for (const entry of RUGBY_SUGGESTION_ENTRIES) {
+    entry.misheard.lastIndex = 0;
+    const match = entry.misheard.exec(text);
+    if (match && match[0].toLowerCase() !== entry.canonical.toLowerCase()) {
+      const key = match[0].toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        found.push({ wrong: match[0], suggestion: entry.canonical });
+      }
+    }
+  }
+
+  const tokens = text.match(/\b[a-zA-Z]{4,}\b/g) ?? [];
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (seen.has(low) || CANONICAL_RUGBY_WORDS.includes(low)) continue;
+    for (const target of CANONICAL_RUGBY_WORDS) {
+      if (Math.abs(low.length - target.length) > 1) continue;
+      if (low[0] !== target[0]) continue;
+      const dist = editDistance(low, target);
+      if (dist === 1) {
+        seen.add(low);
+        found.push({ wrong: tok, suggestion: target });
+        break;
+      }
+    }
+    if (found.length >= 3) break;
+  }
+
+  return found.slice(0, 3);
+}
+
+/**
+ * Merges newly parsed voice phases into an existing multi-phase VoiceParsedPlay
+ * so parsing/speaking on Phase 2+ keeps earlier phases intact and always appends
+ * or replaces strictly at targetPhaseIdx in chronological order.
+ */
+function mergeParsedVoicePhase(
+  existing: VoiceParsedPlay | null,
+  incoming: VoiceParsedPlay,
+  targetPhaseIdx: number,
+): VoiceParsedPlay {
+  if (!existing || existing.phases.length === 0 || targetPhaseIdx === 0) {
+    return incoming;
+  }
+  const merged = [...existing.phases];
+  const insertAt = Math.min(targetPhaseIdx, merged.length);
+  if (incoming.phases.length === 1) {
+    merged[insertAt] = incoming.phases[0];
+  } else {
+    merged.splice(insertAt, 1, ...incoming.phases);
+  }
+  const renumbered = merged.map((p, idx) => ({
+    ...p,
+    phaseNumber: idx + 1,
+    inheritsFromPhase: idx === 0 ? null : idx,
+  }));
+  const lastPhase = renumbered[renumbered.length - 1];
+  const lastAction = lastPhase?.actions[lastPhase.actions.length - 1];
+  return {
+    ...existing,
+    rawTranscript: [existing.rawTranscript, incoming.rawTranscript].filter(Boolean).join(' '),
+    normalizedTranscript: [existing.normalizedTranscript, incoming.normalizedTranscript]
+      .filter(Boolean)
+      .join(' '),
+    corrections: Array.from(new Set([...existing.corrections, ...incoming.corrections])),
+    warnings: Array.from(new Set([...existing.warnings, ...incoming.warnings])),
+    phases: renumbered,
+    activeBallCarrier: lastAction?.to ?? incoming.activeBallCarrier ?? existing.activeBallCarrier,
+  };
+}
 
 interface PhaseDraft {
   id: string;
@@ -408,6 +609,17 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const [showTrails, setShowTrails] = useState(true);
   const [phaseFilter, setPhaseFilter] = useState<'all' | number>('all');
   const [spotlightJersey, setSpotlightJersey] = useState<number | null>(null);
+  const [showMemoryBank, setShowMemoryBank] = useState(false);
+  const [showAdvancedTools, setShowAdvancedTools] = useState(false);
+  const [showTour, setShowTour] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(DESIGNER_TOUR_KEY) !== '1';
+    } catch {
+      return false;
+    }
+  });
+  const [designerHistory, setDesignerHistory] = useState<DesignerSnapshot[]>([]);
+  const [designerFuture, setDesignerFuture] = useState<DesignerSnapshot[]>([]);
   const [genError, setGenError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -442,6 +654,9 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const voiceAppendRef = useRef<boolean>(voiceAppendMode);
   const voiceParsedRef = useRef<VoiceParsedPlay | null>(voiceParsedPlay);
   const voiceHistoryRef = useRef<VoiceParsedPlay[]>(voiceHistory);
+  const designerHistoryRef = useRef<DesignerSnapshot[]>(designerHistory);
+  const designerFutureRef = useRef<DesignerSnapshot[]>(designerFuture);
+  const startingStepRef = useRef<PlayStep>(startingStep);
 
   useEffect(() => {
     voiceParsedRef.current = voiceParsedPlay;
@@ -449,6 +664,15 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   useEffect(() => {
     voiceHistoryRef.current = voiceHistory;
   }, [voiceHistory]);
+  useEffect(() => {
+    designerHistoryRef.current = designerHistory;
+  }, [designerHistory]);
+  useEffect(() => {
+    designerFutureRef.current = designerFuture;
+  }, [designerFuture]);
+  useEffect(() => {
+    startingStepRef.current = startingStep;
+  }, [startingStep]);
 
   useEffect(() => {
     phasesRef.current = phases;
@@ -564,16 +788,91 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     }, 2800);
   };
 
-  // Escape closes cleanly when no nested dialog is open
+  const pushDesignerHistory = () => {
+    const snap: DesignerSnapshot = {
+      phases: phasesRef.current,
+      voiceParsedPlay: voiceParsedRef.current,
+      startingStep: startingStepRef.current,
+    };
+    setDesignerHistory((prev) => [...prev.slice(-19), snap]);
+    setDesignerFuture([]);
+  };
+
+  const handleDesignerUndo = () => {
+    const prev = designerHistoryRef.current;
+    if (prev.length === 0) return;
+    const last = prev[prev.length - 1];
+    const currentSnap: DesignerSnapshot = {
+      phases: phasesRef.current,
+      voiceParsedPlay: voiceParsedRef.current,
+      startingStep: startingStepRef.current,
+    };
+    setDesignerHistory(prev.slice(0, -1));
+    setDesignerFuture((fut) => [...fut.slice(-19), currentSnap]);
+    setPhases(last.phases);
+    setVoiceParsedPlay(last.voiceParsedPlay);
+    setStartingStep(last.startingStep);
+    setIsPlaying(false);
+    setPlayTime(0);
+    notify('Undid last change');
+  };
+
+  const handleDesignerRedo = () => {
+    const fut = designerFutureRef.current;
+    if (fut.length === 0) return;
+    const next = fut[fut.length - 1];
+    const currentSnap: DesignerSnapshot = {
+      phases: phasesRef.current,
+      voiceParsedPlay: voiceParsedRef.current,
+      startingStep: startingStepRef.current,
+    };
+    setDesignerFuture(fut.slice(0, -1));
+    setDesignerHistory((hist) => [...hist.slice(-19), currentSnap]);
+    setPhases(next.phases);
+    setVoiceParsedPlay(next.voiceParsedPlay);
+    setStartingStep(next.startingStep);
+    setIsPlaying(false);
+    setPlayTime(0);
+    notify('Redid change');
+  };
+
+  const handleDismissTour = () => {
+    setShowTour(false);
+    try {
+      window.localStorage.setItem(DESIGNER_TOUR_KEY, '1');
+    } catch {
+      // ignore storage failure
+    }
+  };
+
+  // Keyboard shortcuts: Escape closes, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Y redo
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !reviewModalPlay && !deleteTarget) {
         onClose();
+        return;
+      }
+      if (view !== 'design' || reviewModalPlay || deleteTarget) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleDesignerUndo();
+      } else if (
+        (mod && e.key.toLowerCase() === 'z' && e.shiftKey) ||
+        (mod && e.key.toLowerCase() === 'y')
+      ) {
+        e.preventDefault();
+        handleDesignerRedo();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, reviewModalPlay, deleteTarget]);
+  }, [onClose, reviewModalPlay, deleteTarget, view]);
 
   // Draw Setup Preview Canvas (15 Home/Blue attacking players only)
   useEffect(() => {
@@ -673,6 +972,13 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       totalDurationSec: totalDuration,
     };
   }, [droneFrame, isPlaying, playTime, flatSteps, activeFlatStepIdx, totalDuration]);
+
+  const liveBallLocation = useMemo(
+    () =>
+      droneFrame?.ballLocation ??
+      getPitchLocationContext(evaluatedFrame.ball.x, evaluatedFrame.ball.y),
+    [droneFrame, evaluatedFrame.ball.x, evaluatedFrame.ball.y],
+  );
 
   // Draw Design Canvas
   useEffect(() => {
@@ -928,12 +1234,19 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     if (!targetPhase) return;
     setGenError(null);
 
+    pushDesignerHistory();
     const effectiveDesc =
       descriptionOverride !== undefined ? descriptionOverride : targetPhase.description;
     const prevStep = getPreviousStepForPhase(idxToSave);
 
     setIsPlaying(false);
-    setPlayTime(0);
+    // Keep manual phase order faithful: clear any global Live Sim override so Phase 1 → Phase 2 → ... renders verbatim
+    if (voiceParsedRef.current) {
+      setVoiceParsedPlay(null);
+    }
+    if (spatialSimEnabled) {
+      setSpatialSimEnabled(false);
+    }
 
     const result = applyManualPhaseInstructions({
       phaseNumber: idxToSave + 1,
@@ -943,24 +1256,39 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       lineoutOrder: phase === 'lineout' ? lineoutOrder : undefined,
     });
 
-    setPhases((prev) =>
-      prev.map((ph, idx) =>
-        idx === idxToSave
-          ? {
-              ...ph,
-              description: effectiveDesc,
-              steps: result.steps,
-              lastSummary: result.summary,
-              lastWarning: result.warning,
-              lastClauses: result.clauses,
-              lastVoiceCorrections: result.voiceCorrections,
-            }
-          : ph,
-      ),
+    const nextPhases = (phasesRef.current ?? phases).map((ph, idx) =>
+      idx === idxToSave
+        ? {
+            ...ph,
+            description: effectiveDesc,
+            steps: result.steps,
+            lastSummary: result.summary,
+            lastWarning: result.warning,
+            lastClauses: result.clauses,
+            lastVoiceCorrections: result.voiceCorrections,
+          }
+        : ph,
     );
+    setPhases(nextPhases);
 
-    const firstBeatFlatIdx = getFlatStartIdxForPhase(idxToSave);
-    setActiveFlatStepIdx(firstBeatFlatIdx + result.steps.length - 1);
+    // Jump straight to the end of the phase we just applied (never back to t=0)
+    let firstBeatFlatIdx = 1;
+    for (let i = 0; i < idxToSave; i++) {
+      firstBeatFlatIdx += nextPhases[i]?.steps.length ?? 0;
+    }
+    const targetFlatIdx = firstBeatFlatIdx + result.steps.length - 1;
+    let targetTime = 0;
+    let cursor = 1;
+    for (const ph of nextPhases) {
+      for (const st of ph.steps) {
+        if (cursor <= targetFlatIdx) {
+          targetTime += Math.max(0.4, st.durationSec);
+        }
+        cursor++;
+      }
+    }
+    setActiveFlatStepIdx(targetFlatIdx);
+    setPlayTime(targetTime);
     notify(
       result.movedJerseys.length > 0
         ? `Phase ${idxToSave + 1}: moved ${result.movedJerseys.map((j) => `#${j}`).join(', ')} (${
@@ -968,7 +1296,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
           } beat${result.steps.length === 1 ? '' : 's'})`
         : result.warning
           ? `Phase ${idxToSave + 1} notes saved — no player moves matched`
-          : `Phase ${idxToSave + 1} added — drag players & ball into place`,
+          : `Phase ${idxToSave + 1} added after Phase ${idxToSave} — drag players & ball to fine-tune`,
     );
   };
 
@@ -1099,16 +1427,19 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
             }
           }
 
-          const nextParsed = parseRugbyVoicePlay(captured);
+          const rawParsed = parseRugbyVoicePlay(captured);
+          const nextParsed = mergeParsedVoicePhase(existingParsed, rawParsed, targetIdx);
           if (existingParsed) setVoiceHistory((h) => [...h.slice(-9), existingParsed]);
           setVoiceParsedPlay(nextParsed);
           setVoiceEditFeedback(null);
 
           if (hasNewSpeech) {
             notify(
-              `Parsed ${nextParsed.phases.length} phase${
-                nextParsed.phases.length === 1 ? '' : 's'
-              } into chips`,
+              targetIdx > 0 && existingParsed
+                ? `Added speech into Phase ${targetIdx + 1} (${nextParsed.phases.length} total phases)`
+                : `Parsed ${nextParsed.phases.length} phase${
+                    nextParsed.phases.length === 1 ? '' : 's'
+                  } into chips`,
             );
           }
           if (autoBuildRef.current && (hasNewSpeech || manualStopRef.current)) {
@@ -1156,7 +1487,8 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     if (!activeParsed || activeParsed.phases.length === 0) {
       const raw = phasesRef.current[activePhaseIdx]?.description ?? '';
       if (!raw.trim()) return;
-      const fresh = parseRugbyVoicePlay(raw);
+      const freshRaw = parseRugbyVoicePlay(raw);
+      const fresh = mergeParsedVoicePhase(voiceParsedRef.current, freshRaw, activePhaseIdx);
       setVoiceParsedPlay(fresh);
       if (fresh.phases.length === 0) {
         notify('Could not parse phases from transcript yet.');
@@ -1166,31 +1498,125 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       return;
     }
 
-    const compiled = compileVoicePlayToSteps(activeParsed, startingStep);
+    pushDesignerHistory();
+    // Continue from the end of previous phase instead of resetting to startingStep when on Phase 2+
+    const baseStep = activePhaseIdx > 0 ? getPreviousStepForPhase(activePhaseIdx) : startingStep;
+    const targetVoicePlay: VoiceParsedPlay =
+      activePhaseIdx > 0 && activeParsed.phases.length > activePhaseIdx
+        ? {
+            ...activeParsed,
+            phases: [
+              {
+                ...activeParsed.phases[activePhaseIdx],
+                phaseNumber: 1,
+                inheritsFromPhase: null,
+              },
+            ],
+          }
+        : activeParsed;
+    const compiled = compileVoicePlayToSteps(targetVoicePlay, baseStep);
     if (compiled.length === 0) return;
 
     setIsPlaying(false);
-    setPlayTime(0);
 
-    // Group compiled steps cleanly into the current phase (inheriting prior ruck coordinates, zero pitch reset)
-    setPhases((prev) =>
-      prev.map((ph, idx) =>
-        idx === activePhaseIdx
-          ? {
-              ...ph,
-              steps: compiled,
-              lastSummary: `Applied ${activeParsed.phases.length} voice phase${
-                activeParsed.phases.length === 1 ? '' : 's'
-              } (${compiled.length} animated beats, backline advancing forward).`,
-              lastWarning:
-                activeParsed.warnings.length > 0 ? activeParsed.warnings.join(' · ') : null,
-            }
-          : ph,
-      ),
+    // Group compiled steps cleanly into the current phase (preserving Phase 1 -> Phase 2 order)
+    const nextPhases = (phasesRef.current ?? phases).map((ph, idx) =>
+      idx === activePhaseIdx
+        ? {
+            ...ph,
+            steps: compiled,
+            lastSummary: `Applied ${targetVoicePlay.phases.length} voice phase${
+              targetVoicePlay.phases.length === 1 ? '' : 's'
+            } (${compiled.length} animated beats, backline advancing forward).`,
+            lastWarning:
+              activeParsed.warnings.length > 0 ? activeParsed.warnings.join(' · ') : null,
+          }
+        : ph,
     );
-    const firstBeatFlatIdx = getFlatStartIdxForPhase(activePhaseIdx);
-    setActiveFlatStepIdx(firstBeatFlatIdx + compiled.length - 1);
-    notify(`Loaded ${compiled.length} animated beats from voice chips`);
+    setPhases(nextPhases);
+    let firstBeatFlatIdx = 1;
+    for (let i = 0; i < activePhaseIdx; i++) {
+      firstBeatFlatIdx += nextPhases[i]?.steps.length ?? 0;
+    }
+    const targetFlatIdx = firstBeatFlatIdx + compiled.length - 1;
+    setActiveFlatStepIdx(targetFlatIdx);
+    // Focus scrubber on the start of the active phase window if in Live Sim
+    if (activePhaseIdx === 0) {
+      setPlayTime(0);
+    } else if (activeParsed.phases.length > activePhaseIdx) {
+      setPhaseFilter(activePhaseIdx + 1);
+    } else {
+      setPhaseFilter('all');
+    }
+    notify(
+      activePhaseIdx > 0
+        ? `Updated Phase ${activePhaseIdx + 1} (${compiled.length} beats) — Phase 1 kept in front`
+        : `Loaded ${compiled.length} animated beats from voice chips`,
+    );
+  };
+
+  const handleApplyStarterTemplate = (tpl: (typeof STARTER_TEMPLATES)[number]) => {
+    pushDesignerHistory();
+    setPhase(tpl.phase);
+    setZone(tpl.zone);
+    setFieldSide(tpl.side);
+    const nextFormation = deriveFormation(tpl.phase, restartVariant, tpl.side);
+    const nextConfig: RoomConfig = {
+      ...effectiveConfig,
+      formation: nextFormation,
+      zone: tpl.zone,
+    };
+    const nextStart = buildStartingStep(nextConfig);
+    setStartingStep(nextStart);
+    const parsed = parseRugbyVoicePlay(tpl.text);
+    setVoiceParsedPlay(parsed);
+    setSpatialSimEnabled(false);
+    setLoggedSpatialEvents([]);
+    setVoiceEditFeedback(null);
+    setPhaseFilter('all');
+    updateActivePhase((ph) => ({ ...ph, description: tpl.text }));
+    setPlayTime(0);
+    setIsPlaying(true);
+    if (!playName.trim()) {
+      setPlayName(tpl.label);
+    }
+    notify(`Loaded template "${tpl.label}" — hit Pause or tap a player to spotlight`);
+  };
+
+  const handleAppendMoveChip = (snippet: string) => {
+    const existing = activePhase?.description ?? '';
+    const nextText = existing.trim().length > 0 ? `${existing.trim()} ${snippet}` : snippet;
+    // Only append text to the active phase box — never hijack the pitch or trigger Live Sim until the coach clicks Apply / Parse!
+    updateActivePhase((ph) => ({ ...ph, description: nextText }));
+  };
+
+  const handleSwitchToStepEdit = () => {
+    pushDesignerHistory();
+    if (voiceParsedPlay && voiceParsedPlay.phases.length > 0) {
+      const compiled = compileVoicePlayToSteps(voiceParsedPlay, startingStep);
+      if (compiled.length > 0) {
+        setPhases((prev) =>
+          prev.map((ph, idx) =>
+            idx === activePhaseIdx
+              ? {
+                  ...ph,
+                  steps: compiled,
+                  lastSummary: `Converted ${compiled.length} animated beats for manual step editing.`,
+                }
+              : ph,
+          ),
+        );
+        const firstBeatFlatIdx = getFlatStartIdxForPhase(activePhaseIdx);
+        setActiveFlatStepIdx(firstBeatFlatIdx);
+      }
+    }
+    setVoiceParsedPlay(null);
+    setSpatialSimEnabled(false);
+    setPhaseFilter('all');
+    setShowAdvancedTools(true);
+    setIsPlaying(false);
+    setPlayTime(0);
+    notify('Switched to Step Edit — drag, link, or draw arrows freely');
   };
 
   const handleRunVoiceEdit = (command: string): boolean => {
@@ -1235,6 +1661,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
 
   const handleAddPhase = (preferredMode?: 'text' | 'voice' | 'players') => {
     if (isRecordingVoice) handleCancelVoiceRecording();
+    pushDesignerHistory();
     const nextIdx = phases.length;
     const newPhase = createEmptyPhase(nextIdx + 1);
     if (preferredMode) {
@@ -1246,6 +1673,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   };
 
   const handleRemovePhase = (idx: number) => {
+    pushDesignerHistory();
     if (phases.length <= 1) {
       setPhases([createEmptyPhase(1)]);
       setActivePhaseIdx(0);
@@ -1274,7 +1702,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
     setCustomPlays(next);
     setEditingPlayId(id);
     onSaved?.(toSave);
-    notify(`Saved "${toSave.name}" to your device`);
+    notify(`Saved "${toSave.name}" on this device`);
   };
 
   const handleExportVideo = async () => {
@@ -1377,12 +1805,46 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const { x, y } = getNormalizedCoords(e);
+
+    // Direct tap-to-spotlight in Live Sim (or anytime playback is active)
+    if (droneTimeline) {
+      let spotHit: PlayStepPlayer | null = null;
+      let spotMin = 0.05;
+      for (const p of evaluatedFrame.players) {
+        if (p.team !== 'home') continue;
+        const d = Math.hypot(p.x - x, p.y - y);
+        if (d < spotMin) {
+          spotMin = d;
+          spotHit = p;
+        }
+      }
+      if (spotHit) {
+        const nextJersey = spotlightJersey === spotHit.jersey ? null : spotHit.jersey;
+        setSpotlightJersey(nextJersey);
+        notify(
+          nextJersey
+            ? `Spotlighting #${nextJersey} (${POSITION_NAMES[nextJersey] ?? 'Player'}) — tap again to clear`
+            : 'Cleared player spotlight',
+        );
+        return;
+      }
+      if (!isPlaying && tool !== 'drag') {
+        notify('Tap "Edit Steps" to drag players or draw arrows.');
+        return;
+      }
+      if (!isPlaying) {
+        notify('Live Sim active — tap any jersey to spotlight, or tap "Edit Steps" to move players.');
+      }
+      return;
+    }
+
     if (isPlaying) return;
     if (playTime > 0) setPlayTime(0);
-    const { x, y } = getNormalizedCoords(e);
     const curr = flatSteps[activeFlatStepIdx] ?? startingStep;
 
     if (tool === 'arrow') {
+      pushDesignerHistory();
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
@@ -1409,6 +1871,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       }
       if (!pendingFromId) {
         if (activeFlatStepIdx === 0) {
+          pushDesignerHistory();
           updateFlatStep(0, (s) => ({
             ...s,
             ball: {
@@ -1421,6 +1884,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
           setPendingFromId(hitPlayer.id);
         }
       } else {
+        pushDesignerHistory();
         const fromId = pendingFromId;
         const toId = hitPlayer.id;
         const kind: BallTransferKind =
@@ -1450,8 +1914,10 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       // Ignore if pointer capture is unsupported
     }
     if (hitPlayer) {
+      pushDesignerHistory();
       dragRef.current = { kind: 'player', id: hitPlayer.id };
     } else if (Math.hypot(curr.ball.x - x, curr.ball.y - y) < 0.05) {
+      pushDesignerHistory();
       dragRef.current = { kind: 'ball' };
     }
   };
@@ -1983,7 +2449,31 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 p-3 sm:p-4 overflow-y-auto lg:overflow-hidden">
           {/* Left: Pitch Stage + Timeline + Controls */}
           <div className="shrink-0 lg:shrink lg:flex-1 lg:min-h-0 min-w-0 flex flex-col gap-2.5">
-            {/* Play Name & Canvas Quick Info */}
+            {/* 3-Step First-Visit Onboarding Banner */}
+            {showTour && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#EBF4FE] border border-[#9EC8F8] text-[11px] text-[#0F172A] shrink-0">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span className="font-display font-bold text-[#1558B0] inline-flex items-center gap-1">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Quick Start:
+                  </span>
+                  <span><strong>1.</strong> Pick a starter template or speak a play</span>
+                  <span className="text-[#94A3B8]">·</span>
+                  <span><strong>2.</strong> Tap any jersey to spotlight</span>
+                  <span className="text-[#94A3B8]">·</span>
+                  <span><strong>3.</strong> Play &amp; Save</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDismissTour}
+                  className="h-6 px-2.5 rounded-lg bg-[#1558B0] hover:bg-[#1E40AF] text-white text-[10.5px] font-bold cursor-pointer whitespace-nowrap"
+                >
+                  Got it
+                </button>
+              </div>
+            )}
+
+            {/* Play Name, Unified Mode Pill & Canvas Quick Info */}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -1998,13 +2488,131 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 aria-label="Play name"
                 value={playName}
                 onChange={(e) => setPlayName(e.target.value.slice(0, 48))}
-                placeholder="Name your play (e.g. Lineout Vacuum Blind Sweep)"
-                className="flex-1 min-w-[160px] h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs font-display font-bold text-[#0F172A] placeholder:text-[#94A3B8] placeholder:font-sans placeholder:font-normal"
+                placeholder="Name your play (e.g. Scrum Unders Strike)"
+                className="flex-1 min-w-[150px] h-9 px-3 rounded-lg bg-white border border-[#CBD5E1] focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs font-display font-bold text-[#0F172A] placeholder:text-[#94A3B8] placeholder:font-sans placeholder:font-normal"
               />
-              <span className="hidden sm:inline text-[11px] font-medium text-[#64748B] whitespace-nowrap">
-                {FORMATION_LABELS[effectiveConfig.formation]} · {ZONE_LABELS[effectiveConfig.zone]}
+              {/* Unified Mode Pill: Live Sim vs Step Edit */}
+              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#F1F5F9] border border-[#CBD5E1] shrink-0">
+                <span
+                  className={`h-7 px-2 rounded-md text-[10.5px] font-bold inline-flex items-center gap-1 whitespace-nowrap ${
+                    droneTimeline
+                      ? 'bg-[#1558B0] text-white'
+                      : 'bg-white text-[#0F172A] shadow-xs'
+                  }`}
+                >
+                  {droneTimeline ? 'Live Sim' : 'Step Edit'}
+                </span>
+                {droneTimeline && (
+                  <button
+                    type="button"
+                    onClick={handleSwitchToStepEdit}
+                    title="Convert live play into editable step keyframes"
+                    className="h-7 px-2 rounded-md text-[10.5px] font-semibold text-[#475569] hover:text-[#0F172A] hover:bg-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <Edit3 className="w-3 h-3" />
+                    Edit Steps
+                  </button>
+                )}
+              </div>
+              <span
+                className="hidden sm:inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#F1F5F9] border border-[#CBD5E1] text-[10.5px] font-mono-tabular font-semibold text-[#0F172A] whitespace-nowrap"
+                title={liveBallLocation.summary}
+              >
+                <span className="text-[#1558B0]">
+                  {liveBallLocation.isOnLine
+                    ? liveBallLocation.nearestLine.shortLabel
+                    : liveBallLocation.currentZone.shortLabel}
+                </span>
+                <span className="text-[#64748B]">
+                  {Math.round(liveBallLocation.metersFromOwnGoal)}m
+                </span>
               </span>
+              {showAdvancedTools && (
+                <button
+                  type="button"
+                  onClick={() => setShowMemoryBank((v) => !v)}
+                  className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    showMemoryBank
+                      ? 'bg-[#1558B0] text-white border-[#1558B0]'
+                      : 'bg-white text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
+                  }`}
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Memory Bank</span>
+                </button>
+              )}
             </div>
+
+            {/* Collapsible Pitch Lines & App Knowledge Memory Bank */}
+            {showMemoryBank && (
+              <div className="bg-white border border-[#CBD5E1] rounded-xl p-3 text-[11px] text-[#0F172A] shadow-sm shrink-0 max-h-56 overflow-y-auto space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="font-display font-bold text-xs text-[#0F172A]">
+                      Play Designer Memory Bank — Pitch Lines & Tactical Knowledge
+                    </p>
+                    <p className="text-[10.5px] text-[#64748B]">
+                      Ball live position: <span className="font-semibold text-[#1558B0]">{liveBallLocation.summary}</span> · Blind: {liveBallLocation.blindside} · Open: {liveBallLocation.openside}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowMemoryBank(false)}
+                    className="h-6 px-2 rounded bg-[#F1F5F9] text-[#475569] text-[10.5px] font-semibold cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                  {DESIGNER_MEMORY_BANK.longitudinalLines.map((line) => {
+                    const isNearest = liveBallLocation.nearestLine.id === line.id;
+                    return (
+                      <div
+                        key={line.id}
+                        className={`px-2 py-1.5 rounded-lg border flex items-start justify-between gap-2 ${
+                          isNearest
+                            ? 'bg-[#EBF4FE] border-[#62A9F1]'
+                            : 'bg-[#F8FAFC] border-[#E2E8F0]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[11px] flex items-center gap-1.5">
+                            <span>{line.label}</span>
+                            {isNearest && (
+                              <span className="text-[9.5px] font-bold text-[#1558B0] uppercase">
+                                Active
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[10px] text-[#64748B] leading-snug">
+                            {line.tacticalMeaning}
+                          </p>
+                        </div>
+                        <span className="font-mono-tabular text-[10px] font-bold text-[#334155] whitespace-nowrap">
+                          {line.metersFromOwnGoal}m
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="pt-1.5 border-t border-[#E2E8F0] grid grid-cols-1 sm:grid-cols-3 gap-2 text-[10px] text-[#475569]">
+                  <div>
+                    <span className="font-semibold text-[#0F172A]">Width Lines (70m):</span>{' '}
+                    {DESIGNER_MEMORY_BANK.lateralLines.map((l) => `${l.shortLabel} (${l.metersFromLeftTouch}m)`).join(' · ')}
+                  </div>
+                  <div>
+                    <span className="font-semibold text-[#0F172A]">Timing Rules:</span>{' '}
+                    Depth {DESIGNER_MEMORY_BANK.knowledge.depthToPaceMeters[0]}–{DESIGNER_MEMORY_BANK.knowledge.depthToPaceMeters[1]}m · Pre-release {DESIGNER_MEMORY_BANK.knowledge.preReleaseLeadWindowSec[0]}–{DESIGNER_MEMORY_BANK.knowledge.preReleaseLeadWindowSec[1]}s · Decoy bite {DESIGNER_MEMORY_BANK.knowledge.decoyHesitationSec}s
+                  </div>
+                  <div>
+                    <span className="font-semibold text-[#0F172A]">Core Rules:</span>{' '}
+                    Scrum starts #{DESIGNER_MEMORY_BANK.knowledge.scrumStartsWithJersey} · No forward passes · Shapes: {DESIGNER_MEMORY_BANK.knowledge.attackStructures.join(' / ')} · Def: {DESIGNER_MEMORY_BANK.knowledge.defenseSystems.join(' / ')}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Pitch Canvas */}
             <div className="w-full lg:flex-1 lg:min-h-0 flex items-center justify-center">
@@ -2017,11 +2625,13 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   onPointerUp={handleCanvasPointerUp}
                   onPointerCancel={handleCanvasPointerUp}
                   className={`block w-full h-full touch-gamepad ${
-                    !isPlaying
-                      ? tool === 'drag'
-                        ? 'cursor-grab active:cursor-grabbing'
-                        : 'cursor-crosshair'
-                      : 'cursor-default'
+                    droneTimeline
+                      ? 'cursor-pointer'
+                      : !isPlaying
+                        ? tool === 'drag'
+                          ? 'cursor-grab active:cursor-grabbing'
+                          : 'cursor-crosshair'
+                        : 'cursor-default'
                   }`}
                 />
                 <div className="pointer-events-none absolute bottom-2.5 left-1/2 -translate-x-1/2 px-3.5 py-1 rounded-xl bg-white/95 border border-white/80 text-xs font-semibold text-[#0F172A] shadow-md max-w-[92%] truncate">
@@ -2105,151 +2715,191 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 className="flex-1 min-w-[100px] accent-[#1A6FC4]"
               />
 
-              {/* Fine-tune tools */}
+              {/* Undo / Redo + Progressive Disclosure Toggle */}
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    setTool('drag');
-                    setPendingFromId(null);
-                  }}
-                  title="Drag any player or ball"
-                  className={`h-8 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
-                    tool === 'drag'
-                      ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
-                      : 'bg-white text-[#475569] border-[#CBD5E1]'
-                  }`}
+                  disabled={designerHistory.length === 0}
+                  onClick={handleDesignerUndo}
+                  title="Undo (Ctrl/Cmd+Z)"
+                  aria-label="Undo last edit"
+                  className="h-8 w-8 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] disabled:opacity-40 flex items-center justify-center cursor-pointer text-[#475569]"
                 >
-                  <Hand className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Drag</span>
+                  <Undo2 className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setTool('link');
-                    setPendingFromId(null);
-                  }}
-                  title="Link ball transfer between jerseys"
-                  className={`h-8 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
-                    tool === 'link'
-                      ? 'bg-[#FEFCE8] text-[#854D0E] border-[#EAB308]'
-                      : 'bg-white text-[#475569] border-[#CBD5E1]'
-                  }`}
+                  disabled={designerFuture.length === 0}
+                  onClick={handleDesignerRedo}
+                  title="Redo (Ctrl/Cmd+Shift+Z)"
+                  aria-label="Redo last edit"
+                  className="h-8 w-8 rounded-lg bg-white border border-[#CBD5E1] hover:border-[#62A9F1] disabled:opacity-40 flex items-center justify-center cursor-pointer text-[#475569]"
                 >
-                  <Link2 className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Link</span>
+                  <Redo2 className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setTool('arrow');
-                    setPendingFromId(null);
-                  }}
-                  title="Draw arrow"
-                  className={`h-8 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
-                    tool === 'arrow'
-                      ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
-                      : 'bg-white text-[#475569] border-[#CBD5E1]'
+                  onClick={() => setShowAdvancedTools((v) => !v)}
+                  className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                    showAdvancedTools
+                      ? 'bg-[#181818] text-white border-[#181818]'
+                      : 'bg-white text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
                   }`}
                 >
-                  <ArrowUpRight className="w-3.5 h-3.5" />
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Tactics &amp; Tools</span>
                 </button>
-                {tool === 'arrow' && (
-                  <>
-                    {DRAW_COLORS.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => setDrawColor(c)}
-                        className={`w-5 h-5 rounded-full border cursor-pointer ${
-                          drawColor === c ? 'border-[#0F172A] ring-2 ring-[#62A9F1]' : 'border-[#CBD5E1]'
-                        }`}
-                        style={{ backgroundColor: c }}
-                        aria-label={`Color ${c}`}
-                      />
-                    ))}
-                    <button
-                      type="button"
-                      disabled={activeStepObj.drawings.length === 0}
-                      onClick={() =>
-                        updateFlatStep(activeFlatStepIdx, (s) => ({
-                          ...s,
-                          drawings: s.drawings.slice(0, -1),
-                        }))
-                      }
-                      aria-label="Undo arrow"
-                      className="h-8 w-8 rounded-lg bg-white border border-[#CBD5E1] disabled:opacity-40 flex items-center justify-center cursor-pointer"
-                    >
-                      <Undo2 className="w-3.5 h-3.5" />
-                    </button>
-                  </>
-                )}
               </div>
             </div>
 
-            {/* 15v15 Spatial Simulation Controls (Shape, Defence, Ruck, Events, Trails, Player Mode) */}
-            {!droneTimeline && (
-              <div className="flex items-center justify-between gap-2 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-2.5 py-1.5 shrink-0 text-[10.5px]">
-                <span className="text-[#475569] font-medium">
-                  Preview live 15v15 shape, pods, backfield pendulum & defence systems from this setup.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSpatialSimEnabled(true);
-                    setLoggedSpatialEvents([]);
-                    setPlayTime(0);
-                    setIsPlaying(true);
-                  }}
-                  className="h-6 px-2.5 rounded bg-[#1558B0] text-white font-semibold cursor-pointer whitespace-nowrap"
-                >
-                  15v15 Spatial Sim
-                </button>
-              </div>
-            )}
-
-            {droneTimeline && (
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-2.5 py-1.5 shrink-0 text-[10.5px]">
-                {/* Phase Filter */}
-                {droneTimeline.phases.length > 0 ? (
-                  <div className="flex items-center gap-1">
-                    <span className="font-semibold text-[#64748B] mr-0.5">Phase</span>
+            {/* Compact Phase Filter always visible when Live Sim has multiple phases */}
+            {droneTimeline && droneTimeline.phases.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 shrink-0 text-[10.5px]">
+                <div className="flex items-center gap-1">
+                  <span className="font-semibold text-[#64748B] mr-0.5">Phase</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPhaseFilter('all');
+                      setPlayTime(0);
+                    }}
+                    className={`h-6 px-2 rounded font-semibold cursor-pointer ${
+                      phaseFilter === 'all'
+                        ? 'bg-[#181818] text-white'
+                        : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {droneTimeline.phases.map((ph) => (
                     <button
+                      key={ph.phaseNumber}
                       type="button"
                       onClick={() => {
-                        setPhaseFilter('all');
-                        setPlayTime(0);
+                        setPhaseFilter(ph.phaseNumber);
+                        setPlayTime(ph.startSec);
+                        setIsPlaying(false);
                       }}
-                      className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
-                        phaseFilter === 'all'
+                      className={`h-6 px-2 rounded font-semibold cursor-pointer ${
+                        phaseFilter === ph.phaseNumber
                           ? 'bg-[#181818] text-white'
                           : 'bg-white border border-[#CBD5E1] text-[#475569]'
                       }`}
                     >
-                      All
+                      P{ph.phaseNumber}
                     </button>
-                    {droneTimeline.phases.map((ph) => (
-                      <button
-                        key={ph.phaseNumber}
-                        type="button"
-                        onClick={() => {
-                          setPhaseFilter(ph.phaseNumber);
-                          setPlayTime(ph.startSec);
-                          setIsPlaying(false);
-                        }}
-                        className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
-                          phaseFilter === ph.phaseNumber
-                            ? 'bg-[#181818] text-white'
-                            : 'bg-white border border-[#CBD5E1] text-[#475569]'
-                        }`}
-                      >
-                        P{ph.phaseNumber}
-                      </button>
-                    ))}
+                  ))}
+                </div>
+                <span className="text-[10.5px] text-[#64748B] hidden sm:inline">
+                  Tap any blue jersey on the pitch to spotlight their line
+                </span>
+              </div>
+            )}
+
+            {/* Collapsible Tactics & Tools Drawer (Progressive Disclosure) */}
+            {showAdvancedTools && (
+              <div className="flex flex-col gap-2 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl p-2.5 shrink-0 text-[10.5px]">
+                {/* Drawing / Step-edit Tools */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="font-semibold text-[#64748B] mr-0.5">Canvas</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTool('drag');
+                        setPendingFromId(null);
+                      }}
+                      title="Drag any player or ball"
+                      className={`h-7 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
+                        tool === 'drag'
+                          ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
+                          : 'bg-white text-[#475569] border-[#CBD5E1]'
+                      }`}
+                    >
+                      <Hand className="w-3.5 h-3.5" />
+                      <span>Drag</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTool('link');
+                        setPendingFromId(null);
+                      }}
+                      title="Link ball transfer between jerseys"
+                      className={`h-7 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
+                        tool === 'link'
+                          ? 'bg-[#FEFCE8] text-[#854D0E] border-[#EAB308]'
+                          : 'bg-white text-[#475569] border-[#CBD5E1]'
+                      }`}
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Link</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTool('arrow');
+                        setPendingFromId(null);
+                      }}
+                      title="Draw arrow"
+                      className={`h-7 px-2 rounded-lg text-[11px] font-semibold border flex items-center gap-1 cursor-pointer ${
+                        tool === 'arrow'
+                          ? 'bg-[#EBF4FE] text-[#1558B0] border-[#62A9F1]'
+                          : 'bg-white text-[#475569] border-[#CBD5E1]'
+                      }`}
+                    >
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                      <span>Arrow</span>
+                    </button>
+                    {tool === 'arrow' && (
+                      <>
+                        {DRAW_COLORS.map((c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => setDrawColor(c)}
+                            className={`w-5 h-5 rounded-full border cursor-pointer ${
+                              drawColor === c
+                                ? 'border-[#0F172A] ring-2 ring-[#62A9F1]'
+                                : 'border-[#CBD5E1]'
+                            }`}
+                            style={{ backgroundColor: c }}
+                            aria-label={`Color ${c}`}
+                          />
+                        ))}
+                        <button
+                          type="button"
+                          disabled={activeStepObj.drawings.length === 0}
+                          onClick={() =>
+                            updateFlatStep(activeFlatStepIdx, (s) => ({
+                              ...s,
+                              drawings: s.drawings.slice(0, -1),
+                            }))
+                          }
+                          aria-label="Undo arrow"
+                          className="h-7 w-7 rounded-lg bg-white border border-[#CBD5E1] disabled:opacity-40 flex items-center justify-center cursor-pointer"
+                        >
+                          <Undo2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
                   </div>
-                ) : (
-                  <div className="flex items-center gap-1">
-                    <span className="font-semibold text-[#1558B0]">15v15 Live</span>
+
+                  {!droneTimeline && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSpatialSimEnabled(true);
+                        setLoggedSpatialEvents([]);
+                        setPlayTime(0);
+                        setIsPlaying(true);
+                      }}
+                      className="h-7 px-2.5 rounded-lg bg-[#1558B0] text-white font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      15v15 Spatial Sim
+                    </button>
+                  )}
+                  {droneTimeline && droneTimeline.phases.length === 0 && (
                     <button
                       type="button"
                       onClick={() => {
@@ -2258,157 +2908,188 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         setIsPlaying(false);
                         setPlayTime(0);
                       }}
-                      className="h-6 px-1.5 rounded bg-white border border-[#CBD5E1] text-[#475569] font-semibold cursor-pointer"
+                      className="h-7 px-2 rounded-lg bg-white border border-[#CBD5E1] text-[#475569] font-semibold cursor-pointer"
                     >
                       Exit Sim
-                    </button>
-                  </div>
-                )}
-
-                {/* Attack Pod Structure */}
-                <div className="flex items-center gap-1">
-                  <span className="font-semibold text-[#64748B] mr-0.5">Shape</span>
-                  {(['1-3-3-1', '2-4-2'] as const).map((shape) => (
-                    <button
-                      key={shape}
-                      type="button"
-                      onClick={() => setAttackStructure(shape)}
-                      className={`h-6 px-1.5 rounded font-mono-tabular font-semibold cursor-pointer ${
-                        attackStructure === shape
-                          ? 'bg-[#0F172A] text-white'
-                          : 'bg-white border border-[#CBD5E1] text-[#475569]'
-                      }`}
-                    >
-                      {shape}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Defence System */}
-                <div className="flex items-center gap-1">
-                  <span className="font-semibold text-[#64748B] mr-0.5">Def</span>
-                  {(
-                    [
-                      { id: 'off', label: 'Off' },
-                      { id: 'hold', label: 'Hold' },
-                      { id: 'drift', label: 'Drift' },
-                      { id: 'blitz', label: 'Blitz' },
-                    ] as const
-                  ).map((mode) => (
-                    <button
-                      key={mode.id}
-                      type="button"
-                      onClick={() => setDroneDefence(mode.id)}
-                      className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
-                        droneDefence === mode.id || (mode.id === 'blitz' && droneDefence === 'rush')
-                          ? 'bg-[#DC2626] text-white'
-                          : 'bg-white border border-[#CBD5E1] text-[#475569]'
-                      }`}
-                    >
-                      {mode.label}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Ruck Tempo */}
-                <div className="flex items-center gap-1">
-                  <span className="font-semibold text-[#64748B] mr-0.5">Ruck</span>
-                  {(
-                    [
-                      { id: 'quick', label: '2.0s' },
-                      { id: 'normal', label: '3.0s' },
-                      { id: 'slow', label: '4.5s' },
-                    ] as const
-                  ).map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => setRuckTempo(t.id)}
-                      className={`h-6 px-1.5 rounded font-mono-tabular font-semibold cursor-pointer ${
-                        ruckTempo === t.id
-                          ? 'bg-[#1558B0] text-white'
-                          : 'bg-white border border-[#CBD5E1] text-[#475569]'
-                      }`}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Live Spatial Event Triggers */}
-                <div className="flex items-center gap-1">
-                  <span className="font-semibold text-[#64748B] mr-0.5">Event</span>
-                  {(
-                    [
-                      { type: 'RUCK', label: 'Ruck' },
-                      { type: 'PASS', label: 'Pass' },
-                      { type: 'LINE_BREAK', label: 'Break' },
-                      { type: 'TURNOVER', label: 'Turnover' },
-                    ] as const
-                  ).map((ev) => (
-                    <button
-                      key={ev.type}
-                      type="button"
-                      onClick={() => {
-                        const triggerTime = Math.max(0.08, playTime);
-                        setLoggedSpatialEvents((prev) => [
-                          ...prev,
-                          {
-                            id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                            timeSec: triggerTime,
-                            type: ev.type as TimedSpatialEventType,
-                          },
-                        ]);
-                        notify(`${ev.label} triggered at ${triggerTime.toFixed(1)}s`);
-                        setIsPlaying(true);
-                      }}
-                      className="h-6 px-1.5 rounded font-semibold cursor-pointer bg-white border border-[#CBD5E1] text-[#0F172A] hover:border-[#1558B0]"
-                    >
-                      {ev.label}
-                    </button>
-                  ))}
-                  {loggedSpatialEvents.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoggedSpatialEvents([]);
-                        setPlayTime(0);
-                      }}
-                      className="h-6 px-1.5 rounded font-semibold cursor-pointer text-[#DC2626] underline"
-                    >
-                      Reset ({loggedSpatialEvents.length})
                     </button>
                   )}
                 </div>
 
-                {/* Trails & Player Mode */}
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setShowTrails((v) => !v)}
-                    className={`h-6 px-2 rounded font-semibold cursor-pointer border ${
-                      showTrails
-                        ? 'bg-[#EBF4FE] border-[#62A9F1] text-[#1558B0]'
-                        : 'bg-white border-[#CBD5E1] text-[#64748B]'
-                    }`}
-                  >
-                    Trails
-                  </button>
-                  <select
-                    aria-label="Player Mode spotlight jersey"
-                    value={spotlightJersey ?? ''}
-                    onChange={(e) =>
-                      setSpotlightJersey(e.target.value ? Number(e.target.value) : null)
-                    }
-                    className="h-6 px-1.5 rounded border border-[#CBD5E1] bg-white text-[10.5px] font-semibold text-[#0F172A] cursor-pointer"
-                  >
-                    <option value="">Player Mode: Off</option>
-                    {Array.from({ length: 15 }, (_, idx) => idx + 1).map((num) => (
-                      <option key={num} value={num}>
-                        Spotlight #{num}
-                      </option>
-                    ))}
-                  </select>
+                {/* 15v15 Spatial Controls */}
+                {droneTimeline && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#E2E8F0]">
+                    {/* Attack Pod Structure */}
+                    <div className="flex items-center gap-1">
+                      <span className="font-semibold text-[#64748B] mr-0.5">Shape</span>
+                      {(['1-3-3-1', '2-4-2'] as const).map((shape) => (
+                        <button
+                          key={shape}
+                          type="button"
+                          onClick={() => setAttackStructure(shape)}
+                          className={`h-6 px-1.5 rounded font-mono-tabular font-semibold cursor-pointer ${
+                            attackStructure === shape
+                              ? 'bg-[#0F172A] text-white'
+                              : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                          }`}
+                        >
+                          {shape}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Defence System */}
+                    <div className="flex items-center gap-1">
+                      <span className="font-semibold text-[#64748B] mr-0.5">Def</span>
+                      {(
+                        [
+                          { id: 'off', label: 'Off' },
+                          { id: 'hold', label: 'Hold' },
+                          { id: 'drift', label: 'Drift' },
+                          { id: 'blitz', label: 'Blitz' },
+                        ] as const
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() => setDroneDefence(mode.id)}
+                          className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
+                            droneDefence === mode.id ||
+                            (mode.id === 'blitz' && droneDefence === 'rush')
+                              ? 'bg-[#DC2626] text-white'
+                              : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                          }`}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Ruck Tempo */}
+                    <div className="flex items-center gap-1">
+                      <span className="font-semibold text-[#64748B] mr-0.5">Ruck</span>
+                      {(
+                        [
+                          { id: 'quick', label: '2.0s' },
+                          { id: 'normal', label: '3.0s' },
+                          { id: 'slow', label: '4.5s' },
+                        ] as const
+                      ).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setRuckTempo(t.id)}
+                          className={`h-6 px-1.5 rounded font-mono-tabular font-semibold cursor-pointer ${
+                            ruckTempo === t.id
+                              ? 'bg-[#1558B0] text-white'
+                              : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Live Spatial Event Triggers */}
+                    <div className="flex items-center gap-1">
+                      <span className="font-semibold text-[#64748B] mr-0.5">Event</span>
+                      {(
+                        [
+                          { type: 'RUCK', label: 'Ruck' },
+                          { type: 'PASS', label: 'Pass' },
+                          { type: 'LINE_BREAK', label: 'Break' },
+                          { type: 'TURNOVER', label: 'Turnover' },
+                        ] as const
+                      ).map((ev) => (
+                        <button
+                          key={ev.type}
+                          type="button"
+                          onClick={() => {
+                            const triggerTime = Math.max(0.08, playTime);
+                            setLoggedSpatialEvents((prev) => [
+                              ...prev,
+                              {
+                                id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                                timeSec: triggerTime,
+                                type: ev.type as TimedSpatialEventType,
+                              },
+                            ]);
+                            notify(`${ev.label} triggered at ${triggerTime.toFixed(1)}s`);
+                            setIsPlaying(true);
+                          }}
+                          className="h-6 px-1.5 rounded font-semibold cursor-pointer bg-white border border-[#CBD5E1] text-[#0F172A] hover:border-[#1558B0]"
+                        >
+                          {ev.label}
+                        </button>
+                      ))}
+                      {loggedSpatialEvents.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoggedSpatialEvents([]);
+                            setPlayTime(0);
+                          }}
+                          className="h-6 px-1.5 rounded font-semibold cursor-pointer text-[#DC2626] underline"
+                        >
+                          Reset ({loggedSpatialEvents.length})
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Trails & Player Mode */}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowTrails((v) => !v)}
+                        className={`h-6 px-2 rounded font-semibold cursor-pointer border ${
+                          showTrails
+                            ? 'bg-[#EBF4FE] border-[#62A9F1] text-[#1558B0]'
+                            : 'bg-white border-[#CBD5E1] text-[#64748B]'
+                        }`}
+                      >
+                        Trails
+                      </button>
+                      <select
+                        aria-label="Player Mode spotlight jersey"
+                        value={spotlightJersey ?? ''}
+                        onChange={(e) =>
+                          setSpotlightJersey(e.target.value ? Number(e.target.value) : null)
+                        }
+                        className="h-6 px-1.5 rounded border border-[#CBD5E1] bg-white text-[10.5px] font-semibold text-[#0F172A] cursor-pointer"
+                      >
+                        <option value="">Player Mode: Off</option>
+                        {Array.from({ length: 15 }, (_, idx) => idx + 1).map((num) => (
+                          <option key={num} value={num}>
+                            Spotlight #{num}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {/* Beat Strip inside Tactics & Tools */}
+                <div className="flex items-center gap-1.5 overflow-x-auto pt-1.5 border-t border-[#E2E8F0]">
+                  <span className="font-semibold text-[#64748B] shrink-0">Beats</span>
+                  {flatSteps.map((s, idx) => {
+                    const isCurrent = isPlaying
+                      ? evaluatedFrame.stepIndex === idx
+                      : activeFlatStepIdx === idx;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => jumpToFlatStep(idx)}
+                        className={`h-7 px-2 rounded-lg border text-[10.5px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                          isCurrent
+                            ? 'bg-[#62A9F1] text-[#0D0D0D] border-[#62A9F1] font-bold'
+                            : 'bg-white text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
+                        }`}
+                      >
+                        <span className="font-mono-tabular font-bold">{idx === 0 ? 'S' : idx}</span>
+                        <span className="max-w-[120px] truncate">{s.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -2443,7 +3124,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               );
             })()}
 
-            {tool === 'link' && (
+            {tool === 'link' && !droneTimeline && (
               <div className="px-3 py-1.5 rounded-lg bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <span>
                   {activeFlatStepIdx === 0
@@ -2472,30 +3153,6 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                 )}
               </div>
             )}
-
-            {/* Beat Strip */}
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 shrink-0">
-              {flatSteps.map((s, idx) => {
-                const isCurrent = isPlaying
-                  ? evaluatedFrame.stepIndex === idx
-                  : activeFlatStepIdx === idx;
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => jumpToFlatStep(idx)}
-                    className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                      isCurrent
-                        ? 'bg-[#62A9F1] text-[#0D0D0D] border-[#62A9F1] font-bold'
-                        : 'bg-white text-[#475569] border-[#CBD5E1] hover:border-[#62A9F1]'
-                    }`}
-                  >
-                    <span className="font-mono-tabular font-bold">{idx === 0 ? 'S' : idx}</span>
-                    <span className="max-w-[130px] truncate">{s.label}</span>
-                  </button>
-                );
-              })}
-            </div>
           </div>
 
           {/* Right: Phase Script & Per-Player Action Builder */}
@@ -2611,6 +3268,32 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                   </button>
                 </div>
 
+                {/* One-Tap Starter Templates (shown only on blank Phase 1 so existing plays are never overwritten) */}
+                {(activePhase.mode === 'text' || activePhase.mode === 'voice') &&
+                  activePhaseIdx === 0 &&
+                  !activePhase.description.trim() &&
+                  phases.every((p) => p.steps.length === 0) && (
+                  <div className="flex flex-col gap-2 shrink-0">
+                    <div>
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-[#64748B] mb-1">
+                        Try a Starter Play
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {STARTER_TEMPLATES.map((tpl) => (
+                          <button
+                            key={tpl.id}
+                            type="button"
+                            onClick={() => handleApplyStarterTemplate(tpl)}
+                            className="h-7 px-2 rounded-lg bg-[#EBF4FE] hover:bg-[#DBEAFE] border border-[#9EC8F8] text-[10.5px] font-semibold text-[#1558B0] cursor-pointer whitespace-nowrap transition-colors"
+                          >
+                            {tpl.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Describe Phase Mode (Text) */}
                 {activePhase.mode === 'text' ? (
                   <div className="flex flex-col gap-2">
@@ -2636,6 +3319,44 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                       }
                       className="w-full p-3 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8] leading-relaxed resize-y"
                     />
+                    <div className="flex flex-wrap gap-1">
+                      {QUICK_MOVE_CHIPS.map((chip) => (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={() => handleAppendMoveChip(chip.snippet)}
+                          className="h-6 px-2 rounded-md bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] text-[10px] font-semibold text-[#334155] cursor-pointer whitespace-nowrap"
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                    {(() => {
+                      const suggestions = findRugbySuggestions(activePhase.description);
+                      if (suggestions.length === 0) return null;
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#FFFBEB] border border-[#FCD34D] text-[10.5px] text-[#92400E]">
+                          {suggestions.map((s) => (
+                            <button
+                              key={`${s.wrong}-${s.suggestion}`}
+                              type="button"
+                              onClick={() => {
+                                const re = new RegExp(
+                                  `\\b${s.wrong.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+                                  'i',
+                                );
+                                const fixed = activePhase.description.replace(re, s.suggestion);
+                                updateActivePhase((ph) => ({ ...ph, description: fixed }));
+                                notify(`Replaced "${s.wrong}" → "${s.suggestion}"`);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-white border border-[#F59E0B] font-semibold hover:bg-[#FEF3C7] cursor-pointer"
+                            >
+                              Did you mean &ldquo;{s.suggestion}&rdquo; for &ldquo;{s.wrong}&rdquo;?
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 ) : activePhase.mode === 'voice' ? (
                   /* Voice Command Mode */
@@ -2762,13 +3483,24 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              const nextParsed = parseRugbyVoicePlay(activePhase.description);
+                              const rawParsed = parseRugbyVoicePlay(activePhase.description);
+                              const nextParsed = mergeParsedVoicePhase(
+                                voiceParsedPlay,
+                                rawParsed,
+                                activePhaseIdx,
+                              );
                               if (voiceParsedPlay) {
                                 setVoiceHistory((h) => [...h.slice(-9), voiceParsedPlay]);
                               }
                               setVoiceParsedPlay(nextParsed);
                               setVoiceEditFeedback(null);
-                              notify(`Parsed ${nextParsed.phases.length} phase${nextParsed.phases.length === 1 ? '' : 's'} into chips`);
+                              notify(
+                                activePhaseIdx > 0 && voiceParsedPlay
+                                  ? `Updated Phase ${activePhaseIdx + 1} (${nextParsed.phases.length} total phases)`
+                                  : `Parsed ${nextParsed.phases.length} phase${
+                                      nextParsed.phases.length === 1 ? '' : 's'
+                                    } into chips`,
+                              );
                             }}
                             className="text-[10.5px] font-bold text-[#1A6FC4] hover:underline cursor-pointer"
                           >
@@ -2786,6 +3518,44 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                         placeholder='Speak or paste: "Scrum on the left, backline set flat, defenders drifting. 9 plays 10. 10 plays 12 who runs a short line off 10 and sets up a ruck in midfield with 6 and 8 cleaning."'
                         className="w-full p-2.5 rounded-xl bg-[#F8FAFC] border border-[#CBD5E1] focus:bg-white focus:border-[#1A6FC4] focus:ring-2 focus:ring-[#62A9F1]/25 focus:outline-none text-xs text-[#0F172A] placeholder:text-[#94A3B8] leading-relaxed resize-y"
                       />
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {QUICK_MOVE_CHIPS.map((chip) => (
+                          <button
+                            key={chip.label}
+                            type="button"
+                            onClick={() => handleAppendMoveChip(chip.snippet)}
+                            className="h-6 px-2 rounded-md bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] text-[10px] font-semibold text-[#334155] cursor-pointer whitespace-nowrap"
+                          >
+                            {chip.label}
+                          </button>
+                        ))}
+                      </div>
+                      {(() => {
+                        const suggestions = findRugbySuggestions(activePhase.description);
+                        if (suggestions.length === 0) return null;
+                        return (
+                          <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#FFFBEB] border border-[#FCD34D] text-[10.5px] text-[#92400E]">
+                            {suggestions.map((s) => (
+                              <button
+                                key={`${s.wrong}-${s.suggestion}`}
+                                type="button"
+                                onClick={() => {
+                                  const re = new RegExp(
+                                    `\\b${s.wrong.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+                                    'i',
+                                  );
+                                  const fixed = activePhase.description.replace(re, s.suggestion);
+                                  updateActivePhase((ph) => ({ ...ph, description: fixed }));
+                                  notify(`Replaced "${s.wrong}" → "${s.suggestion}"`);
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-white border border-[#F59E0B] font-semibold hover:bg-[#FEF3C7] cursor-pointer"
+                              >
+                                Did you mean &ldquo;{s.suggestion}&rdquo; for &ldquo;{s.wrong}&rdquo;?
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {voiceParsedPlay && voiceParsedPlay.phases.length > 0 && (
@@ -3018,6 +3788,14 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       {view === 'saved' && (
         <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
           <div className="max-w-5xl mx-auto">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <h3 className="font-display font-bold text-sm text-[#0F172A]">
+                Saved Plays ({customPlays.length})
+              </h3>
+              <span className="text-[11px] text-[#64748B]">
+                Saved on this device · export Video or Run Live to share with your squad
+              </span>
+            </div>
             {customPlays.length === 0 ? (
               <div className="py-16 px-4 text-center bg-white border border-[#E2E8F0] rounded-2xl flex flex-col items-center gap-3">
                 <p className="font-display font-bold text-base text-[#0F172A]">

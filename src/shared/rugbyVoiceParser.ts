@@ -1,3 +1,8 @@
+import {
+  findPitchLineByText,
+  getPitchLocationContext,
+  type PitchLineId,
+} from './pitchMemoryBank';
 import { clampPitchX, clampPitchY, DEFAULT_TRANSFER_PEAK_Z } from './plays';
 import {
   PITCH_BOUNDS,
@@ -83,6 +88,8 @@ export interface RuckAnchor {
   /** Normalized field width coordinate (0 left/top touchline -> 1 right/bottom touchline) */
   lateralX: number;
   zone: RuckZone | SideLabel;
+  /** Exact nearest pitch line ID from the Play Designer memory bank */
+  lineId?: PitchLineId;
   blindsideResolved: 'left' | 'right';
   opensideResolved: 'left' | 'right';
 }
@@ -172,10 +179,12 @@ function makeRuckAnchor(
 ): RuckAnchor {
   const clampedLat = Math.round(Math.max(0.06, Math.min(0.94, lateralX)) * 1000) / 1000;
   const clampedX = Math.round(clampPitchX(pitchX) * 1000) / 1000;
+  const loc = getPitchLocationContext(clampedX, clampedLat);
   return {
     pitchX: clampedX,
     lateralX: clampedLat,
     zone,
+    lineId: loc.nearestLine.id,
     ...resolveSidesFromLateral(clampedLat),
   };
 }
@@ -500,7 +509,10 @@ export function parseRugbyVoicePlay(rawTranscript: string): VoiceParsedPlay {
       : 'def_drift';
 
   const startLateral = initialSide === 'left' ? 0.22 : initialSide === 'right' ? 0.78 : 0.48;
-  let prevEndRuck = makeRuckAnchor(0.45, startLateral, initialSide);
+  const openingClause = normalizedTranscript.slice(0, 120);
+  const openingLine = findPitchLineByText(openingClause);
+  const startPitchX = openingLine ? openingLine.normX : 0.45;
+  let prevEndRuck = makeRuckAnchor(startPitchX, startLateral, initialSide);
   let activeBallCarrier: number | null = initialSetPiece === 'lineout' ? 2 : 9;
   let ruckCount = 0;
 
@@ -950,7 +962,11 @@ export function parseRugbyVoicePlay(rawTranscript: string): VoiceParsedPlay {
                     ? 0.2
                     : 0.8
                   : endRuck.lateralX;
-          endRuck = makeRuckAnchor(Math.min(0.92, endRuck.pitchX + 0.065), nextLat, zone);
+          const matchedRuckLine = findPitchLineByText(clause);
+          const nextPitchX = matchedRuckLine
+            ? matchedRuckLine.normX
+            : Math.min(0.92, endRuck.pitchX + 0.065);
+          endRuck = makeRuckAnchor(nextPitchX, nextLat, zone);
           actions.push(
             createAction(nextId(), {
               type: 'ruck',

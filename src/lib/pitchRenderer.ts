@@ -161,21 +161,38 @@ export function renderRugbyPitchFrame(
   ctx.setLineDash([]);
 
   if (!opts.compact) {
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-    ctx.font = `700 ${Math.max(9, Math.round(w * 0.009))}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.font = `700 ${Math.max(9, Math.round(w * 0.0088))}px "JetBrains Mono", monospace`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     const marks: Array<[number, string]> = [
-      [PITCH_BOUNDS.TRY_LEFT, 'TRY'],
-      [PITCH_BOUNDS.TWENTY_TWO_LEFT, '22'],
+      [PITCH_BOUNDS.TRY_LEFT, 'OWN TRY'],
+      [PITCH_BOUNDS.FIVE_M_LEFT, '5'],
+      [PITCH_BOUNDS.TWENTY_TWO_LEFT, 'OWN 22'],
       [PITCH_BOUNDS.TEN_M_LEFT, '10'],
       [PITCH_BOUNDS.HALFWAY, '50'],
       [PITCH_BOUNDS.TEN_M_RIGHT, '10'],
-      [PITCH_BOUNDS.TWENTY_TWO_RIGHT, '22'],
-      [PITCH_BOUNDS.TRY_RIGHT, 'TRY'],
+      [PITCH_BOUNDS.TWENTY_TWO_RIGHT, 'OPP 22'],
+      [PITCH_BOUNDS.FIVE_M_RIGHT, '5'],
+      [PITCH_BOUNDS.TRY_RIGHT, 'OPP TRY'],
     ];
     for (const [lx, text] of marks) {
       ctx.fillText(text, lx * w, topY - Math.max(3, h * 0.007));
+    }
+  } else if (w >= 240) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+    ctx.font = `700 ${Math.max(7.5, Math.round(w * 0.019))}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    const shortMarks: Array<[number, string]> = [
+      [PITCH_BOUNDS.TRY_LEFT, 'TRY'],
+      [PITCH_BOUNDS.TWENTY_TWO_LEFT, '22'],
+      [PITCH_BOUNDS.HALFWAY, '50'],
+      [PITCH_BOUNDS.TWENTY_TWO_RIGHT, '22'],
+      [PITCH_BOUNDS.TRY_RIGHT, 'TRY'],
+    ];
+    for (const [lx, text] of shortMarks) {
+      ctx.fillText(text, lx * w, topY - Math.max(2, h * 0.007));
     }
   }
 

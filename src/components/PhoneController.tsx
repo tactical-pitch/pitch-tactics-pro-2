@@ -80,6 +80,19 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
   const lastActionTriggerRef = useRef<number>(0);
   const [controlNotice, setControlNotice] = useState<string | null>(null);
   const controlNoticeTimerRef = useRef<number | null>(null);
+  const [confirmLeaveArmed, setConfirmLeaveArmed] = useState(false);
+  const leaveTimerRef = useRef<number | null>(null);
+  const prevHasBallRef = useRef<boolean>(false);
+
+  const triggerHaptic = useCallback((pattern: number | number[]) => {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(pattern);
+      }
+    } catch {
+      // Ignore if vibration API unavailable or blocked
+    }
+  }, []);
 
   // WebRTC Voice Manager
   const voiceRef = useRef<SquadVoiceManager | null>(null);
@@ -123,12 +136,38 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
   }, []);
 
   useEffect(() => {
+    if (hasBall && !prevHasBallRef.current) {
+      triggerHaptic(18);
+    }
+    prevHasBallRef.current = hasBall;
+  }, [hasBall, triggerHaptic]);
+
+  useEffect(() => {
     return () => {
       if (controlNoticeTimerRef.current !== null) {
         window.clearTimeout(controlNoticeTimerRef.current);
       }
+      if (leaveTimerRef.current !== null) {
+        window.clearTimeout(leaveTimerRef.current);
+      }
     };
   }, []);
+
+  const handleLeavePress = () => {
+    if (!confirmLeaveArmed) {
+      setConfirmLeaveArmed(true);
+      flashControlNotice('Tap Leave again to exit room');
+      if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = window.setTimeout(() => {
+        setConfirmLeaveArmed(false);
+        leaveTimerRef.current = null;
+      }, 2600);
+      return;
+    }
+    setConfirmLeaveArmed(false);
+    if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
+    onLeave();
+  };
 
   useEffect(() => {
     if (compactFrame) {
@@ -389,10 +428,13 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
       const useRecent = activeMag < 0.12 && now - lastRunDirRef.current.at < 750;
       const aimX = useRecent ? lastRunDirRef.current.vx : aimVecRef.current.vx;
       const aimY = useRecent ? lastRunDirRef.current.vy : aimVecRef.current.vy;
+      triggerHaptic([24, 15, 18]);
       send({ type: 'player:kick', aimX, aimY });
     } else if (kind === 'pass_left') {
+      triggerHaptic(14);
       send({ type: 'player:pass', direction: 'left' });
     } else {
+      triggerHaptic(14);
       send({ type: 'player:pass', direction: 'right' });
     }
   };
@@ -710,12 +752,18 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
 
           <button
             type="button"
-            onClick={onLeave}
-            title="Leave room"
-            className="h-9 px-2.5 rounded-xl bg-white border border-[#CBD5E1] hover:border-[#DC2626] text-xs font-semibold text-[#475569] hover:text-[#DC2626] flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+            onClick={handleLeavePress}
+            title={confirmLeaveArmed ? 'Tap again to leave room' : 'Leave room'}
+            className={`h-9 px-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+              confirmLeaveArmed
+                ? 'bg-[#FEF2F2] border-[#DC2626] text-[#DC2626]'
+                : 'bg-white border-[#CBD5E1] hover:border-[#DC2626] text-[#475569] hover:text-[#DC2626]'
+            }`}
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Leave</span>
+            <span className={confirmLeaveArmed ? 'inline' : 'hidden md:inline'}>
+              {confirmLeaveArmed ? 'Confirm?' : 'Leave'}
+            </span>
           </button>
         </div>
       </div>
@@ -723,6 +771,24 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
       {!connected && (
         <div className="bg-[#FEFCE8] border-b border-[#FDE68A] px-3 py-1 text-center text-[11px] font-semibold text-[#854D0E] shrink-0">
           Connection paused — reconnecting to live pitch room…
+        </div>
+      )}
+
+      {!isPaused && !isReplay && selfPlayer && (
+        <div
+          className={`px-3 py-0.5 text-center text-[11px] font-semibold border-b shrink-0 ${
+            hasBall
+              ? 'bg-[#FEF9C3] border-[#FACC15] text-[#713F12]'
+              : canGrabLooseBall
+                ? 'bg-[#EBF4FE] border-[#62A9F1] text-[#1558B0]'
+                : 'bg-[#F8FAFC] border-[#E2E8F0] text-[#475569]'
+          }`}
+        >
+          {hasBall
+            ? `#${selfPlayer.jersey} has the ball — pass left/right or kick`
+            : canGrabLooseBall
+              ? `Ball right beside #${selfPlayer.jersey} — tap Pass or Kick`
+              : `Jersey #${selfPlayer.jersey} — move into space or call for the ball`}
         </div>
       )}
 
@@ -737,7 +803,11 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
 
       {isReplay && (
         <div className="bg-[#EBF4FE] border-b border-[#62A9F1] px-3 py-1 flex items-center justify-center gap-2 text-xs font-bold text-[#1558B0] shrink-0">
-          <span>REPLAY MODE — Controls locked</span>
+          <span>
+            {selfPlayer
+              ? `REPLAY ACTIVE — Watch #${selfPlayer.jersey}'s line on the pitch`
+              : 'REPLAY MODE — Controls locked'}
+          </span>
           {role === 'coach' && (
             <button
               type="button"
