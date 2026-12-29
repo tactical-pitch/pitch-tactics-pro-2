@@ -225,13 +225,11 @@ export default function App() {
       return (
         <main className="fixed inset-0 w-screen h-[100dvh] bg-[#F8FAFC] safe-area-shell flex flex-col items-center justify-between p-2 sm:p-3 gap-2 overflow-hidden">
           <div className="w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-2xl bg-white border border-[#E2E8F0] shadow-[0_1px_2px_rgba(15,23,42,0.04)] shrink-0">
-            <div className="bg-[#181818] px-2.5 py-1 rounded-lg flex items-center shrink-0">
-              <img
-                src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
-                alt="Pitch Tactics"
-                className="h-6 w-auto object-contain"
-              />
-            </div>
+            <img
+              src="/assets/aistudio/pitch_tactics_logo_light.png"
+              alt="Pitch Tactics"
+              className="h-8 w-auto object-contain shrink-0"
+            />
             <div className="flex items-center gap-1.5">
               <FullScreenButton compact />
               <button
@@ -279,24 +277,29 @@ export default function App() {
         ) : !mobileShowJoin && !joinedViaQr && urlView !== 'controller' ? (
           <div className="w-full h-full flex flex-col justify-between p-4 gap-4 overflow-y-auto bg-[#F8FAFC]">
             <div className="flex items-center justify-between gap-2 shrink-0">
-              <div className="bg-[#181818] px-2.5 py-1.5 rounded-lg flex items-center shrink-0">
-                <img
-                  src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
-                  alt="Pitch Tactics"
-                  className="h-6 w-auto object-contain"
-                />
-              </div>
+              <img
+                src="/assets/aistudio/cn_mark_light.png"
+                alt="Pitch Tactics"
+                className="h-8 w-8 object-contain shrink-0"
+              />
               <FullScreenButton compact showInstallOption />
             </div>
 
-            <div className="w-full max-w-md mx-auto my-auto flex flex-col gap-4 py-2">
-              <div className="text-center space-y-1.5">
-                <h1 className="font-display font-extrabold text-2xl tracking-tight text-[#0F172A]">
-                  What would you like to do?
-                </h1>
-                <p className="text-xs text-[#475569]">
-                  Pick a role to get started right away.
-                </p>
+            <div className="w-full max-w-md mx-auto my-auto flex flex-col gap-5 py-2">
+              <div className="flex flex-col items-center text-center gap-3">
+                <img
+                  src="/assets/aistudio/pitch_tactics_logo_light.png"
+                  alt="Pitch Tactics — for coaches by coaches"
+                  className="h-20 sm:h-24 w-auto object-contain"
+                />
+                <div className="space-y-1">
+                  <h1 className="font-display font-extrabold text-xl tracking-tight text-[#0F172A]">
+                    What would you like to do?
+                  </h1>
+                  <p className="text-xs text-[#475569]">
+                    Pick a role to get started right away.
+                  </p>
+                </div>
               </div>
 
               <div className="flex flex-col gap-3">
@@ -401,15 +404,21 @@ export default function App() {
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
       {/* Clean 3-Zone White Studio Top Bar */}
       <header className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 px-3 sm:px-6 py-2.5 bg-white border-b border-[#E2E8F0] shrink-0">
-        {/* Zone 1: CN Business Logo Anchor */}
+        {/* Zone 1: Pitch Tactics Logo Anchor */}
         <div className="flex items-center whitespace-nowrap shrink-0">
-          <div className="bg-[#181818] px-3 py-1.5 rounded-xl flex items-center shadow-[0_1px_2px_rgba(15,23,42,0.12)]">
+          {layoutMode === 'home' ? (
             <img
-              src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
+              src="/assets/aistudio/cn_mark_light.png"
               alt="Pitch Tactics"
-              className="h-7 w-auto object-contain"
+              className="h-8 w-8 object-contain"
             />
-          </div>
+          ) : (
+            <img
+              src="/assets/aistudio/pitch_tactics_logo_light.png"
+              alt="Pitch Tactics"
+              className="h-9 sm:h-10 w-auto object-contain"
+            />
+          )}
         </div>
 
         {/* Zone 2: View Mode Segmented Control */}
@@ -520,14 +529,21 @@ export default function App() {
       {/* Main Content Stage */}
       <main className="flex-1 flex flex-col items-center justify-start p-4 lg:p-6 gap-5 max-w-[1280px] w-full mx-auto">
         {layoutMode === 'home' && (
-          <section className="w-full max-w-4xl mx-auto my-auto py-8 sm:py-12 flex flex-col items-center text-center gap-7">
-            <div className="space-y-2.5">
-              <h1 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[#0F172A]">
-                What would you like to do?
-              </h1>
-              <p className="text-sm sm:text-base text-[#475569] max-w-xl mx-auto">
-                Sketch multi-phase plays with voice or tap, display a live 15v15 board on TV, or let players join from their phones.
-              </p>
+          <section className="w-full max-w-4xl mx-auto my-auto py-6 sm:py-10 flex flex-col items-center text-center gap-6 sm:gap-8">
+            <div className="flex flex-col items-center gap-4">
+              <img
+                src="/assets/aistudio/pitch_tactics_logo_light.png"
+                alt="Pitch Tactics — for coaches by coaches"
+                className="h-24 sm:h-32 md:h-36 w-auto object-contain"
+              />
+              <div className="space-y-2">
+                <h1 className="font-display font-extrabold text-2xl sm:text-3xl tracking-tight text-[#0F172A]">
+                  What would you like to do?
+                </h1>
+                <p className="text-sm sm:text-base text-[#475569] max-w-xl mx-auto">
+                  Sketch multi-phase plays with voice or tap, display a live 15v15 board on TV, or let players join from their phones.
+                </p>
+              </div>
             </div>
 
             <div className="w-full grid grid-cols-1 md:grid-cols-3 gap-4 text-left">

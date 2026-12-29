@@ -136,13 +136,11 @@ export const TVBroadcastView: React.FC<TVBroadcastViewProps> = ({
   if (!roomState) {
     return (
       <div className="relative w-full aspect-video rounded-2xl overflow-hidden bg-white border border-[#E2E8F0] shadow-[0_4px_20px_-6px_rgba(15,23,42,0.1)] flex flex-col items-center justify-center gap-3">
-        <div className="bg-[#181818] px-4 py-2 rounded-xl">
-          <img
-            src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
-            alt="Pitch Tactics"
-            className="h-9 w-auto object-contain"
-          />
-        </div>
+        <img
+          src="/assets/aistudio/pitch_tactics_logo_light.png"
+          alt="Pitch Tactics"
+          className="h-20 sm:h-24 w-auto object-contain"
+        />
         <p className="text-sm font-medium text-[#475569]">Starting team room broadcast…</p>
       </div>
     );
@@ -161,9 +159,9 @@ export const TVBroadcastView: React.FC<TVBroadcastViewProps> = ({
       {/* Top-Left Broadcast Scorebug (Crisp Frosted White Card + CN Obsidian Mark) */}
       <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-white/95 border border-white/80 shadow-md backdrop-blur-md">
         <img
-          src="/assets/aistudio/coach_neps_logo_51f620c7.png"
+          src="/assets/aistudio/cn_mark_light.png"
           alt="Pitch Tactics"
-          className="h-6 w-6 rounded-md object-cover bg-[#181818]"
+          className="h-6 w-6 object-contain"
         />
         <div className="flex items-center gap-2 text-xs text-[#0F172A]">
           <span className="font-display font-bold tracking-tight text-[#0F172A]">Pitch Tactics</span>

@@ -138,13 +138,11 @@ export const CoachDrawer: React.FC<CoachDrawerProps> = ({
       {/* Top Bar */}
       <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 bg-white border-b border-[#E2E8F0] shadow-[0_1px_2px_rgba(15,23,42,0.03)] shrink-0 overflow-x-auto">
         <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-7 h-7 rounded-lg bg-[#181818] flex items-center justify-center p-0.5 shrink-0">
-            <img
-              src="/assets/aistudio/coach_neps_logo_51f620c7.png"
-              alt="Pitch Tactics Pro"
-              className="w-full h-full rounded object-contain"
-            />
-          </div>
+          <img
+            src="/assets/aistudio/cn_mark_light.png"
+            alt="Pitch Tactics"
+            className="w-7 h-7 object-contain shrink-0"
+          />
           <span className="font-display font-bold text-sm text-[#0F172A] whitespace-nowrap hidden sm:inline">
             Coach Tools
           </span>

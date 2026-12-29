@@ -567,9 +567,9 @@ export const PhoneController: React.FC<PhoneControllerProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 sm:px-3 py-1.5 bg-white border-b border-[#E2E8F0] shrink-0">
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
           <img
-            src="/assets/aistudio/coach_neps_logo_51f620c7.png"
-            alt="Pitch Tactics Pro"
-            className="w-6 h-6 rounded-md shrink-0 bg-[#181818]"
+            src="/assets/aistudio/cn_mark_light.png"
+            alt="Pitch Tactics"
+            className="w-6 h-6 object-contain shrink-0"
           />
           <span className="font-mono-tabular text-xs font-bold tracking-wider text-[#0F172A]">
             {roomState.pin}

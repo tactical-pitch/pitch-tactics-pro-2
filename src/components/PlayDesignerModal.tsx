@@ -2039,13 +2039,11 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       {/* Top Bar — wraps cleanly into two rows on Android/portrait phones */}
       <header className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-5 py-2.5 bg-white border-b border-[#E2E8F0] shrink-0">
         <div className="flex items-center gap-2.5 min-w-0 order-1">
-          <div className="w-8 h-8 rounded-lg bg-[#181818] flex items-center justify-center p-0.5 shrink-0">
-            <img
-              src="/assets/aistudio/coach_neps_logo_51f620c7.png"
-              alt="Pitch Tactics Pro"
-              className="w-full h-full rounded object-contain"
-            />
-          </div>
+          <img
+            src="/assets/aistudio/cn_mark_light.png"
+            alt="Pitch Tactics"
+            className="w-8 h-8 object-contain shrink-0"
+          />
           <div className="min-w-0">
             <h2 className="font-display font-bold text-sm text-[#0F172A] leading-tight truncate">
               Play Designer

@@ -155,13 +155,11 @@ export const JoinModal: React.FC<JoinModalProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 bg-white border border-[#E2E8F0] rounded-2xl px-3.5 py-2.5 shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
         <div className="flex flex-wrap items-center justify-between gap-2 w-full sm:w-auto">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="bg-[#181818] px-2.5 py-1 rounded-lg flex items-center shrink-0">
-              <img
-                src="/assets/aistudio/CN_Coach_Neps_Logo__1__733d1d79.png"
-                alt="Pitch Tactics"
-                className={compact ? 'h-5 w-auto object-contain' : 'h-7 w-auto object-contain'}
-              />
-            </div>
+            <img
+              src="/assets/aistudio/pitch_tactics_logo_light.png"
+              alt="Pitch Tactics"
+              className={compact ? 'h-7 w-auto object-contain shrink-0' : 'h-10 sm:h-11 w-auto object-contain shrink-0'}
+            />
             {roomSummary && (
               <span className="inline-flex items-center gap-1 font-mono-tabular text-xs font-semibold text-[#0F172A]">
                 <Users className="w-3.5 h-3.5 text-[#1A6FC4]" />
