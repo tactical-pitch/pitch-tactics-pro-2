@@ -35,9 +35,17 @@ import {
 } from '../shared/rugbyVoiceParser';
 import {
   buildDronePlayTimeline,
+  buildFreeSpatialTimeline,
   evaluateDroneTimelineAtTime,
   type DroneDefenceMode,
+  type TimedSpatialEvent,
+  type TimedSpatialEventType,
 } from '../shared/playEngine';
+import {
+  formatDynamicRole,
+  formatDynamicRoleShort,
+  type AttackStructure,
+} from '../shared/rugbySpatialEngine';
 import type { RuckTempoMode } from '../shared/rugbyPhysics';
 import {
   clampPitchX,
@@ -393,6 +401,9 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   const [speed, setSpeed] = useState(1);
   const [playTime, setPlayTime] = useState(0);
   const [droneDefence, setDroneDefence] = useState<DroneDefenceMode>('drift');
+  const [attackStructure, setAttackStructure] = useState<AttackStructure>('1-3-3-1');
+  const [spatialSimEnabled, setSpatialSimEnabled] = useState(false);
+  const [loggedSpatialEvents, setLoggedSpatialEvents] = useState<TimedSpatialEvent[]>([]);
   const [ruckTempo, setRuckTempo] = useState<RuckTempoMode>('normal');
   const [showTrails, setShowTrails] = useState(true);
   const [phaseFilter, setPhaseFilter] = useState<'all' | number>('all');
@@ -491,12 +502,32 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
   }, [startingStep, phases]);
 
   const droneTimeline = useMemo(() => {
-    if (!voiceParsedPlay || voiceParsedPlay.phases.length === 0) return null;
-    return buildDronePlayTimeline(voiceParsedPlay, startingStep, {
-      ruckTempo,
-      defenceMode: droneDefence,
-    });
-  }, [voiceParsedPlay, startingStep, ruckTempo, droneDefence]);
+    if (voiceParsedPlay && voiceParsedPlay.phases.length > 0) {
+      return buildDronePlayTimeline(voiceParsedPlay, startingStep, {
+        ruckTempo,
+        defenceMode: droneDefence,
+        attackStructure,
+        loggedEvents: loggedSpatialEvents,
+      });
+    }
+    if (spatialSimEnabled) {
+      return buildFreeSpatialTimeline(startingStep, {
+        ruckTempo,
+        defenceMode: droneDefence,
+        attackStructure,
+        loggedEvents: loggedSpatialEvents,
+      });
+    }
+    return null;
+  }, [
+    voiceParsedPlay,
+    spatialSimEnabled,
+    startingStep,
+    ruckTempo,
+    droneDefence,
+    attackStructure,
+    loggedSpatialEvents,
+  ]);
 
   const activePhaseWindow = useMemo(() => {
     if (!droneTimeline || phaseFilter === 'all') return null;
@@ -698,6 +729,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               isDimmed: p.isDimmed,
               isDecoy: p.isDecoy,
               isHesitating: p.isHesitating,
+              roleLabel: p.dynamicRole ? formatDynamicRoleShort(p.dynamicRole) : undefined,
               trail: p.trail,
             },
           ]),
@@ -714,6 +746,7 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
       transferPreview: droneFrame ? null : transferPreview,
       playerMeta,
       defenders: droneFrame?.defenders,
+      gainlineX: droneFrame?.gainlineX,
       spotlightCurve: droneFrame?.spotlightCurve,
       activeRuck: droneFrame?.activeRuck
         ? { x: droneFrame.activeRuck.x, y: droneFrame.activeRuck.y }
@@ -2154,61 +2187,125 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               </div>
             </div>
 
-            {/* Drone-Cam Live Physics Controls (Phase Filter, Defence, Ruck Tempo, Trails, Player Mode) */}
+            {/* 15v15 Spatial Simulation Controls (Shape, Defence, Ruck, Events, Trails, Player Mode) */}
+            {!droneTimeline && (
+              <div className="flex items-center justify-between gap-2 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-2.5 py-1.5 shrink-0 text-[10.5px]">
+                <span className="text-[#475569] font-medium">
+                  Preview live 15v15 shape, pods, backfield pendulum & defence systems from this setup.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpatialSimEnabled(true);
+                    setLoggedSpatialEvents([]);
+                    setPlayTime(0);
+                    setIsPlaying(true);
+                  }}
+                  className="h-6 px-2.5 rounded bg-[#1558B0] text-white font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  15v15 Spatial Sim
+                </button>
+              </div>
+            )}
+
             {droneTimeline && (
               <div className="flex flex-wrap items-center justify-between gap-2 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl px-2.5 py-1.5 shrink-0 text-[10.5px]">
                 {/* Phase Filter */}
-                <div className="flex items-center gap-1">
-                  <span className="font-semibold text-[#64748B] mr-0.5">Phase</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPhaseFilter('all');
-                      setPlayTime(0);
-                    }}
-                    className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
-                      phaseFilter === 'all'
-                        ? 'bg-[#181818] text-white'
-                        : 'bg-white border border-[#CBD5E1] text-[#475569]'
-                    }`}
-                  >
-                    All
-                  </button>
-                  {droneTimeline.phases.map((ph) => (
+                {droneTimeline.phases.length > 0 ? (
+                  <div className="flex items-center gap-1">
+                    <span className="font-semibold text-[#64748B] mr-0.5">Phase</span>
                     <button
-                      key={ph.phaseNumber}
                       type="button"
                       onClick={() => {
-                        setPhaseFilter(ph.phaseNumber);
-                        setPlayTime(ph.startSec);
-                        setIsPlaying(false);
+                        setPhaseFilter('all');
+                        setPlayTime(0);
                       }}
                       className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
-                        phaseFilter === ph.phaseNumber
+                        phaseFilter === 'all'
                           ? 'bg-[#181818] text-white'
                           : 'bg-white border border-[#CBD5E1] text-[#475569]'
                       }`}
                     >
-                      P{ph.phaseNumber}
+                      All
+                    </button>
+                    {droneTimeline.phases.map((ph) => (
+                      <button
+                        key={ph.phaseNumber}
+                        type="button"
+                        onClick={() => {
+                          setPhaseFilter(ph.phaseNumber);
+                          setPlayTime(ph.startSec);
+                          setIsPlaying(false);
+                        }}
+                        className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
+                          phaseFilter === ph.phaseNumber
+                            ? 'bg-[#181818] text-white'
+                            : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                        }`}
+                      >
+                        P{ph.phaseNumber}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <span className="font-semibold text-[#1558B0]">15v15 Live</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSpatialSimEnabled(false);
+                        setLoggedSpatialEvents([]);
+                        setIsPlaying(false);
+                        setPlayTime(0);
+                      }}
+                      className="h-6 px-1.5 rounded bg-white border border-[#CBD5E1] text-[#475569] font-semibold cursor-pointer"
+                    >
+                      Exit Sim
+                    </button>
+                  </div>
+                )}
+
+                {/* Attack Pod Structure */}
+                <div className="flex items-center gap-1">
+                  <span className="font-semibold text-[#64748B] mr-0.5">Shape</span>
+                  {(['1-3-3-1', '2-4-2'] as const).map((shape) => (
+                    <button
+                      key={shape}
+                      type="button"
+                      onClick={() => setAttackStructure(shape)}
+                      className={`h-6 px-1.5 rounded font-mono-tabular font-semibold cursor-pointer ${
+                        attackStructure === shape
+                          ? 'bg-[#0F172A] text-white'
+                          : 'bg-white border border-[#CBD5E1] text-[#475569]'
+                      }`}
+                    >
+                      {shape}
                     </button>
                   ))}
                 </div>
 
-                {/* Defence Mode */}
+                {/* Defence System */}
                 <div className="flex items-center gap-1">
                   <span className="font-semibold text-[#64748B] mr-0.5">Def</span>
-                  {(['off', 'hold', 'drift', 'rush'] as const).map((mode) => (
+                  {(
+                    [
+                      { id: 'off', label: 'Off' },
+                      { id: 'hold', label: 'Hold' },
+                      { id: 'drift', label: 'Drift' },
+                      { id: 'blitz', label: 'Blitz' },
+                    ] as const
+                  ).map((mode) => (
                     <button
-                      key={mode}
+                      key={mode.id}
                       type="button"
-                      onClick={() => setDroneDefence(mode)}
-                      className={`h-6 px-1.5 rounded capitalize font-semibold cursor-pointer ${
-                        droneDefence === mode
+                      onClick={() => setDroneDefence(mode.id)}
+                      className={`h-6 px-1.5 rounded font-semibold cursor-pointer ${
+                        droneDefence === mode.id || (mode.id === 'blitz' && droneDefence === 'rush')
                           ? 'bg-[#DC2626] text-white'
                           : 'bg-white border border-[#CBD5E1] text-[#475569]'
                       }`}
                     >
-                      {mode}
+                      {mode.label}
                     </button>
                   ))}
                 </div>
@@ -2236,6 +2333,52 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
                       {t.label}
                     </button>
                   ))}
+                </div>
+
+                {/* Live Spatial Event Triggers */}
+                <div className="flex items-center gap-1">
+                  <span className="font-semibold text-[#64748B] mr-0.5">Event</span>
+                  {(
+                    [
+                      { type: 'RUCK', label: 'Ruck' },
+                      { type: 'PASS', label: 'Pass' },
+                      { type: 'LINE_BREAK', label: 'Break' },
+                      { type: 'TURNOVER', label: 'Turnover' },
+                    ] as const
+                  ).map((ev) => (
+                    <button
+                      key={ev.type}
+                      type="button"
+                      onClick={() => {
+                        const triggerTime = Math.max(0.08, playTime);
+                        setLoggedSpatialEvents((prev) => [
+                          ...prev,
+                          {
+                            id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                            timeSec: triggerTime,
+                            type: ev.type as TimedSpatialEventType,
+                          },
+                        ]);
+                        notify(`${ev.label} triggered at ${triggerTime.toFixed(1)}s`);
+                        setIsPlaying(true);
+                      }}
+                      className="h-6 px-1.5 rounded font-semibold cursor-pointer bg-white border border-[#CBD5E1] text-[#0F172A] hover:border-[#1558B0]"
+                    >
+                      {ev.label}
+                    </button>
+                  ))}
+                  {loggedSpatialEvents.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoggedSpatialEvents([]);
+                        setPlayTime(0);
+                      }}
+                      className="h-6 px-1.5 rounded font-semibold cursor-pointer text-[#DC2626] underline"
+                    >
+                      Reset ({loggedSpatialEvents.length})
+                    </button>
+                  )}
                 </div>
 
                 {/* Trails & Player Mode */}
@@ -2270,24 +2413,35 @@ export const PlayDesignerModal: React.FC<PlayDesignerModalProps> = ({
               </div>
             )}
 
-            {/* Player Mode Timing Cue Banner */}
-            {droneFrame?.spotlightCue && spotlightJersey !== null && (
-              <div className="px-3 py-1 rounded-lg bg-[#FEF9C3] border border-[#FACC15] text-[11px] font-semibold text-[#713F12] flex items-center justify-between gap-2 shrink-0">
-                <span>
-                  <span className="font-mono-tabular font-bold mr-1.5">
-                    #{spotlightJersey} · P{droneFrame.spotlightCue.phaseNumber}
+            {/* Player Mode Timing Cue & Live Role Banner */}
+            {droneFrame && spotlightJersey !== null && (() => {
+              const spotP = droneFrame.players.find((p) => p.jersey === spotlightJersey);
+              const roleText = spotP?.dynamicRole ? formatDynamicRole(spotP.dynamicRole) : null;
+              const staminaPct = typeof spotP?.stamina === 'number' ? Math.round(spotP.stamina * 100) : null;
+              if (!droneFrame.spotlightCue && !roleText) return null;
+              return (
+                <div className="px-3 py-1 rounded-lg bg-[#FEF9C3] border border-[#FACC15] text-[11px] font-semibold text-[#713F12] flex items-center justify-between gap-2 shrink-0">
+                  <span>
+                    <span className="font-mono-tabular font-bold mr-1.5">
+                      #{spotlightJersey}
+                      {droneFrame.spotlightCue ? ` · P${droneFrame.spotlightCue.phaseNumber}` : ''}
+                    </span>
+                    {droneFrame.spotlightCue
+                      ? `${droneFrame.spotlightCue.label} (${droneFrame.spotlightCue.role})`
+                      : 'Off-ball spatial flow'}
+                    {roleText ? ` · Role: ${roleText}` : ''}
+                    {staminaPct !== null ? ` · Stamina ${staminaPct}%` : ''}
                   </span>
-                  {droneFrame.spotlightCue.label} ({droneFrame.spotlightCue.role})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSpotlightJersey(null)}
-                  className="text-[10.5px] underline cursor-pointer"
-                >
-                  Clear
-                </button>
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => setSpotlightJersey(null)}
+                    className="text-[10.5px] underline cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              );
+            })()}
 
             {tool === 'link' && (
               <div className="px-3 py-1.5 rounded-lg bg-[#FEFCE8] border border-[#FDE047] text-[11px] text-[#854D0E] flex flex-wrap items-center justify-between gap-2 shrink-0">

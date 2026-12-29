@@ -37,17 +37,22 @@ export interface RenderPitchOptions {
       isDimmed?: boolean;
       isDecoy?: boolean;
       isHesitating?: boolean;
+      roleLabel?: string;
       trail?: Array<{ x: number; y: number; alpha: number }>;
     }
   >;
-  /** Optional toggleable defender markers (Off / Hold / Drift / Rush) */
+  /** Optional toggleable defender markers (full 15v15 spatial defenders) */
   defenders?: Array<
     PlayStepPlayer & {
       headingRad?: number;
       isHesitating?: boolean;
+      isLocked?: boolean;
       role?: string;
+      trail?: Array<{ x: number; y: number; alpha: number }>;
     }
   >;
+  /** Optional live gainline normalized X position */
+  gainlineX?: number;
   /** Optional full running curve when Player Mode spotlights one jersey */
   spotlightCurve?: Array<{ x: number; y: number }>;
   /** Optional active ruck breakdown glow */
@@ -286,7 +291,22 @@ export function renderRugbyPitchFrame(
     }
   }
 
-  // 5c. Active Ruck Ring (subtle tactical marker on ground)
+  // 5c. Subtle live gainline indicator (15v15 spatial engine)
+  if (typeof opts.gainlineX === 'number') {
+    const gx = opts.gainlineX * w;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = Math.max(1.2, w * 0.0014);
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath();
+    ctx.moveTo(gx, topY);
+    ctx.lineTo(gx, bottomY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // 5d. Active Ruck Ring (subtle tactical marker on ground)
   if (opts.activeRuck) {
     const rx0 = opts.activeRuck.x * w;
     const ry0 = opts.activeRuck.y * h;
@@ -348,12 +368,37 @@ export function renderRugbyPitchFrame(
   // 6. Player Jersey Tokens
   const tokenR = Math.max(7, Math.min(20, w * 0.0145));
 
-  // Optional toggleable defender markers (drawn underneath ball, red tactical rings)
+  // Optional toggleable defender markers (full 15v15 red tactical tokens)
   if (opts.defenders && opts.defenders.length > 0) {
+    const isDimmed = Boolean(opts.playerMeta && Object.values(opts.playerMeta).some((m) => m.isSpotlight));
+    for (const def of opts.defenders) {
+      if (def.trail && def.trail.length >= 2) {
+        ctx.save();
+        if (isDimmed) ctx.globalAlpha = 0.25;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (let i = 1; i < def.trail.length; i++) {
+          const prev = def.trail[i - 1];
+          const curr = def.trail[i];
+          ctx.strokeStyle = `rgba(239, 68, 68, ${curr.alpha})`;
+          ctx.lineWidth = Math.max(1.4, w * 0.0016);
+          ctx.beginPath();
+          ctx.moveTo(prev.x * w, prev.y * h);
+          ctx.lineTo(curr.x * w, curr.y * h);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
     for (const def of opts.defenders) {
       const dx = def.x * w;
       const dy = def.y * h;
-      const isDimmed = opts.playerMeta && Object.values(opts.playerMeta).some((m) => m.isSpotlight);
+      const isBlitz = def.role === 'DEF_BLITZ_EDGE';
+      const isJackal = def.role === 'DEF_RUCK_CONTEST';
+      const isGuard = def.role === 'DEF_PILLAR' || def.role === 'DEF_POST';
+      const isPendulumDeep = def.role === 'DEF_PENDULUM_DEEP';
+
       ctx.save();
       if (isDimmed) ctx.globalAlpha = 0.42;
 
@@ -366,6 +411,20 @@ export function renderRugbyPitchFrame(
         ctx.strokeStyle = '#F97316';
         ctx.lineWidth = Math.max(2, tokenR * 0.16);
         ctx.stroke();
+      } else if (isJackal) {
+        ctx.beginPath();
+        ctx.arc(dx, dy, tokenR * 1.24, 0, Math.PI * 2);
+        ctx.strokeStyle = '#FACC15';
+        ctx.lineWidth = Math.max(1.6, tokenR * 0.14);
+        ctx.stroke();
+      } else if (isPendulumDeep) {
+        ctx.beginPath();
+        ctx.arc(dx, dy, tokenR * 1.24, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.52)';
+        ctx.lineWidth = Math.max(1.2, tokenR * 0.1);
+        ctx.setLineDash([3, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
       }
 
       // Directional shoulder chevron facing attack
@@ -378,24 +437,26 @@ export function renderRugbyPitchFrame(
         ctx.lineTo(tokenR * 0.72, -tokenR * 0.44);
         ctx.lineTo(tokenR * 0.72, tokenR * 0.44);
         ctx.closePath();
-        ctx.fillStyle = def.isHesitating ? '#F97316' : 'rgba(239, 68, 68, 0.9)';
+        ctx.fillStyle =
+          def.isHesitating || isBlitz ? '#F97316' : 'rgba(239, 68, 68, 0.9)';
         ctx.fill();
         ctx.restore();
       }
 
       ctx.beginPath();
       ctx.arc(dx, dy, tokenR * 0.92, 0, Math.PI * 2);
-      ctx.fillStyle = COLORS.AWAY_JERSEY;
+      ctx.fillStyle = def.isLocked ? '#991B1B' : COLORS.AWAY_JERSEY;
       ctx.fill();
       ctx.lineWidth = Math.max(1.3, tokenR * 0.12);
-      ctx.strokeStyle = '#7F1D1D';
+      ctx.strokeStyle = isGuard ? '#FFFFFF' : isBlitz ? '#F97316' : '#7F1D1D';
       ctx.stroke();
 
       ctx.fillStyle = COLORS.AWAY_NUMBER;
       ctx.font = `700 ${Math.round(tokenR * 0.8)}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(def.role === 'pillar' ? 'P' : def.role === 'backfield' ? 'F' : String(def.jersey), dx, dy + 0.5);
+      const label = def.role === 'pillar' ? 'P' : def.role === 'backfield' ? 'F' : String(def.jersey);
+      ctx.fillText(label, dx, dy + 0.5);
       ctx.restore();
     }
   }
@@ -486,6 +547,17 @@ export function renderRugbyPitchFrame(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(String(p.jersey), cx, cy + 0.5);
+
+    if (meta?.isSpotlight && meta.roleLabel) {
+      const tagY = cy + tokenR + Math.max(8, tokenR * 0.62);
+      ctx.font = `700 ${Math.max(8, Math.round(tokenR * 0.56))}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = '#0D0D0D';
+      const tw = ctx.measureText(meta.roleLabel).width + 8;
+      const th = Math.max(12, Math.round(tokenR * 0.82));
+      ctx.fillRect(cx - tw / 2, tagY - th / 2, tw, th);
+      ctx.fillStyle = COLORS.GOLD;
+      ctx.fillText(meta.roleLabel, cx, tagY + 0.5);
+    }
     ctx.restore();
   }
 

@@ -31,9 +31,58 @@ import {
   type Vec2,
   DEFENDER_DECOY_HESITATION_SEC,
 } from './rugbyPhysics';
+import {
+  applyUserLoggedEvent,
+  createSpatialMatchState,
+  normToSpatial,
+  spatialToNorm,
+  spatialVelToNorm,
+  stepSimulationTick,
+  updateTacticalAnchors,
+  type AttackStructure,
+  type DefenseSystem,
+  type DynamicRole,
+  type GamePhase,
+  type MatchState,
+} from './rugbySpatialEngine';
 import type { RugbyAction, RuckAnchor, VoiceParsedPlay } from './rugbyVoiceParser';
 
-export type DroneDefenceMode = 'off' | 'hold' | 'drift' | 'rush';
+export type DroneDefenceMode = 'off' | 'hold' | 'drift' | 'rush' | 'blitz';
+
+export type TimedSpatialEventType = 'RUCK' | 'PASS' | 'LINE_BREAK' | 'TURNOVER';
+
+export interface TimedSpatialEvent {
+  id: string;
+  timeSec: number;
+  type: TimedSpatialEventType;
+}
+
+export interface SpatialAgentSnapshot {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  speedMps: number;
+  headingRad: number;
+  dynamicRole: DynamicRole;
+  stamina: number;
+  isLocked: boolean;
+  isHesitating: boolean;
+  userLocked: boolean;
+}
+
+export interface SpatialTimelineSnapshot {
+  timeSec: number;
+  phase: GamePhase;
+  possession: 'A' | 'B';
+  gainlineX: number; // normalized app pitch x
+  ballX: number;
+  ballY: number;
+  ballCarrierId: string | null;
+  ruckPos: Vec2 | null;
+  home: Record<number, SpatialAgentSnapshot>;
+  away: Record<number, SpatialAgentSnapshot>;
+}
 
 export interface PlayerMotionSegment {
   startSec: number;
@@ -135,6 +184,7 @@ export interface DronePlayTimeline {
   totalDurationSec: number;
   ruckTempo: RuckTempoMode;
   defenceMode: DroneDefenceMode;
+  attackStructure: AttackStructure;
   initialPlayers: PlayStepPlayer[];
   tracks: Record<number, PlayerMotionSegment[]>;
   ballEvents: DroneBallEvent[];
@@ -145,6 +195,8 @@ export interface DronePlayTimeline {
   playerCues: DronePlayerCue[];
   defenders: DroneDefenderSpec[];
   callouts: DroneCallout[];
+  spatialDtSec: number;
+  spatialSnapshots: SpatialTimelineSnapshot[];
 }
 
 export interface DroneTrailPoint {
@@ -159,6 +211,10 @@ export interface DronePlayerFrame extends PlayStepPlayer {
   speedMps: number;
   headingRad: number;
   role: string;
+  dynamicRole?: DynamicRole;
+  stamina?: number;
+  isLocked?: boolean;
+  userLocked?: boolean;
   isDecoy: boolean;
   isHesitating: boolean;
   isSpotlight: boolean;
@@ -181,6 +237,9 @@ export interface DroneEvaluatedFrame {
   timeSec: number;
   phaseNumber: number;
   label: string;
+  gamePhase?: GamePhase;
+  possession?: 'A' | 'B';
+  gainlineX?: number;
   players: DronePlayerFrame[];
   defenders: DronePlayerFrame[];
   ball: DroneBallFrame;
@@ -194,12 +253,484 @@ export interface DroneEvaluatedFrame {
 export interface BuildDroneOptions {
   ruckTempo?: RuckTempoMode;
   defenceMode?: DroneDefenceMode;
+  attackStructure?: AttackStructure;
+  loggedEvents?: TimedSpatialEvent[];
 }
 
 export interface EvaluateDroneOptions {
   showTrails?: boolean;
   defenceMode?: DroneDefenceMode;
   spotlightJersey?: number | null;
+}
+
+function toDefenseSystem(mode: DroneDefenceMode): DefenseSystem {
+  if (mode === 'rush' || mode === 'blitz') return 'BLITZ';
+  if (mode === 'hold') return 'HOLD';
+  return 'DRIFT';
+}
+
+const GENERIC_FILL_ROLES = new Set([
+  'Live reload',
+  'Hold depth / drift',
+  'Live drift',
+  'Fold / reload',
+  'Track ball (#9)',
+  'Pendulum cover',
+  'Track ball width',
+  'Reload',
+  'Set deep',
+  'Set flat',
+]);
+
+function isUserLockedSegment(
+  tracks: Record<number, PlayerMotionSegment[]>,
+  jersey: number,
+  tSec: number,
+): boolean {
+  const segs = tracks[jersey];
+  if (!segs || segs.length === 0) return false;
+  for (const s of segs) {
+    if (tSec >= s.startSec && tSec <= s.endSec) {
+      return !GENERIC_FILL_ROLES.has(s.role);
+    }
+  }
+  return false;
+}
+
+function bakeSpatialTimeline(params: {
+  initialPlayers: PlayStepPlayer[];
+  startBallNorm: Vec2;
+  startCarrierJersey: number;
+  totalDurationSec: number;
+  attackStructure: AttackStructure;
+  defenseSystem: DefenseSystem;
+  tracks: Record<number, PlayerMotionSegment[]>;
+  ballEvents: DroneBallEvent[];
+  ruckEvents: DroneRuckEvent[];
+  decoyWindows: DroneDecoyWindow[];
+  loggedEvents: TimedSpatialEvent[];
+  freeMode?: boolean;
+}): { dt: number; snapshots: SpatialTimelineSnapshot[] } {
+  const dt = 0.08;
+  const state: MatchState = createSpatialMatchState({
+    homePlayers: params.initialPlayers,
+    ballNorm: params.startBallNorm,
+    carrierJersey: params.startCarrierJersey,
+    attackStructure: params.attackStructure,
+    defenseSystem: params.defenseSystem,
+    phase: params.freeMode ? 'PHASE_PLAY' : 'SET_PIECE',
+  });
+
+  const sortedLogged = [...params.loggedEvents].sort((a, b) => a.timeSec - b.timeSec);
+  let nextLoggedIdx = 0;
+  let lastAnchorRefresh = -1;
+  let lastRuckStartedIdx = -1;
+  let lastRuckClearedIdx = -1;
+  let lastBallEventKey = '';
+  let manualOverridePhase = false;
+
+  const getHomeBase = (j: number): Vec2 => {
+    const p = params.initialPlayers.find((pl) => pl.team === 'home' && pl.jersey === j);
+    return p ? { x: p.x, y: p.y } : { x: 0.45, y: 0.5 };
+  };
+
+  const sampleScriptedBall = (tSec: number): { pos: Vec2; carrierJersey: number | null; inRuck: boolean } => {
+    for (const ev of params.ballEvents) {
+      if (tSec >= ev.startSec && tSec <= ev.endSec) {
+        if (ev.kind === 'hold' && ev.carrierJersey !== undefined) {
+          return {
+            pos: sampleTrackAt(params.tracks, ev.carrierJersey, tSec, getHomeBase(ev.carrierJersey)).pos,
+            carrierJersey: ev.carrierJersey,
+            inRuck: false,
+          };
+        }
+        if (ev.kind === 'flight' && ev.bezier && ev.flightKind) {
+          const u = (tSec - ev.startSec) / Math.max(0.01, ev.endSec - ev.startSec);
+          const pos = evalCubicBezier(ev.bezier, ev.flightKind === 'grubber' ? evaluateGrubberProgress(u) : u);
+          return { pos, carrierJersey: null, inRuck: false };
+        }
+        if (ev.kind === 'ruck') {
+          const rk = params.ruckEvents.find((r) => tSec >= r.legDriveEndSec && tSec <= r.clearSec);
+          return {
+            pos: rk ? { x: rk.x, y: rk.y } : params.startBallNorm,
+            carrierJersey: null,
+            inRuck: true,
+          };
+        }
+      }
+    }
+    return { pos: params.startBallNorm, carrierJersey: params.startCarrierJersey, inRuck: false };
+  };
+
+  const snapshots: SpatialTimelineSnapshot[] = [];
+  const totalSteps = Math.max(1, Math.ceil(params.totalDurationSec / dt));
+
+  for (let step = 0; step <= totalSteps; step++) {
+    const tSec = Math.min(params.totalDurationSec, step * dt);
+    const activeDecoy =
+      params.decoyWindows.find((d) => tSec >= d.hesitationStartSec && tSec <= d.catchSec + 0.15) ?? null;
+    const isHesitationWindow =
+      activeDecoy !== null &&
+      tSec >= activeDecoy.hesitationStartSec &&
+      tSec <= activeDecoy.hesitationEndSec;
+
+    // 1. Update ball & automatic timeline events (when not overridden by a manual turnover/break)
+    if (!params.freeMode && !manualOverridePhase) {
+      const b = sampleScriptedBall(tSec);
+      const ballSpatial = normToSpatial(b.pos);
+      state.ballPos = ballSpatial;
+      const carrierId = b.carrierJersey ? `home-${b.carrierJersey}` : null;
+      const evKey = `${b.inRuck ? 'R' : 'O'}-${carrierId ?? 'none'}`;
+
+      // Trigger RUCK event cleanly once when entering each scripted ruck
+      const activeRuckIdx = params.ruckEvents.findIndex(
+        (r) => tSec >= r.contactSec && tSec <= r.clearSec,
+      );
+      if (activeRuckIdx >= 0 && activeRuckIdx !== lastRuckStartedIdx) {
+        lastRuckStartedIdx = activeRuckIdx;
+        const rk = params.ruckEvents[activeRuckIdx];
+        const rkSpatial = normToSpatial({ x: rk.x, y: rk.y });
+        const nearestDef = state.players
+          .filter((p) => p.team === 'B')
+          .sort(
+            (a, c) =>
+              Math.hypot(a.pos.x - rkSpatial.x, a.pos.y - rkSpatial.y) -
+              Math.hypot(c.pos.x - rkSpatial.x, c.pos.y - rkSpatial.y),
+          )[0];
+        applyUserLoggedEvent(state, {
+          type: 'RUCK',
+          pos: rkSpatial,
+          carrierId: state.ballCarrierId ?? `home-${params.startCarrierJersey}`,
+          tacklerId: nearestDef?.id ?? 'away-7',
+        });
+        // Keep attacking carrier controlled by timeline leg-drive/present roll so no attacker freezes
+        const attCarrier = state.players.find((p) => p.team === 'A' && p.lockTimer > 0);
+        if (attCarrier) attCarrier.lockTimer = 0;
+        lastAnchorRefresh = tSec;
+      } else if (
+        lastRuckStartedIdx >= 0 &&
+        lastRuckClearedIdx !== lastRuckStartedIdx &&
+        tSec > params.ruckEvents[lastRuckStartedIdx].clearSec
+      ) {
+        lastRuckClearedIdx = lastRuckStartedIdx;
+        applyUserLoggedEvent(state, {
+          type: 'PASS',
+          fromId: 'home-9',
+          toId: carrierId ?? 'home-9',
+          ballPos: ballSpatial,
+        });
+        lastAnchorRefresh = tSec;
+      } else if (evKey !== lastBallEventKey && !b.inRuck && carrierId) {
+        state.ballCarrierId = carrierId;
+        state.phase = 'PHASE_PLAY';
+        state.ruckPos = null;
+        if (ballSpatial.y > state.gainlineY + 0.4) {
+          state.gainlineY = ballSpatial.y;
+        }
+        updateTacticalAnchors(state);
+        lastAnchorRefresh = tSec;
+      }
+      lastBallEventKey = evKey;
+    } else if (state.ballCarrierId) {
+      // In free mode or after manual override, ball follows active carrier
+      const carrier = state.players.find((p) => p.id === state.ballCarrierId);
+      if (carrier) {
+        state.ballPos = { ...carrier.pos };
+        if (state.phase === 'LINE_BREAK') {
+          // Carrier surges aggressively toward opponent tryline during line break
+          const advance = state.attackDir * 7.8 * dt;
+          carrier.pos.y = clamp(carrier.pos.y + advance, 1.5, 98.5);
+          carrier.vel = { x: 0, y: state.attackDir * 7.8 };
+          state.ballPos = { ...carrier.pos };
+          state.gainlineY = carrier.pos.y;
+        }
+      }
+    }
+
+    // 2. Apply any user-logged spatial events (RUCK / PASS / LINE_BREAK / TURNOVER)
+    while (nextLoggedIdx < sortedLogged.length && sortedLogged[nextLoggedIdx].timeSec <= tSec + 0.001) {
+      const ev = sortedLogged[nextLoggedIdx++];
+      const attTeam = state.possession;
+      const defTeam = attTeam === 'A' ? 'B' : 'A';
+      const carrier =
+        state.players.find((p) => p.id === state.ballCarrierId) ??
+        state.players.find((p) => p.team === attTeam && p.jersey === 10) ??
+        state.players.find((p) => p.team === attTeam)!;
+
+      if (ev.type === 'RUCK') {
+        const nearestDef = state.players
+          .filter((p) => p.team === defTeam)
+          .sort(
+            (a, c) =>
+              Math.hypot(a.pos.x - state.ballPos.x, a.pos.y - state.ballPos.y) -
+              Math.hypot(c.pos.x - state.ballPos.x, c.pos.y - state.ballPos.y),
+          )[0];
+        applyUserLoggedEvent(state, {
+          type: 'RUCK',
+          pos: { ...state.ballPos },
+          carrierId: carrier.id,
+          tacklerId: nearestDef?.id ?? `${defTeam === 'B' ? 'away' : 'home'}-7`,
+        });
+        manualOverridePhase = true;
+      } else if (ev.type === 'PASS') {
+        const nextReceiver = state.players
+          .filter((p) => p.team === attTeam && p.id !== carrier.id && p.lockTimer <= 0)
+          .sort(
+            (a, c) =>
+              Math.hypot(a.pos.x - state.ballPos.x, a.pos.y - state.ballPos.y) -
+              Math.hypot(c.pos.x - state.ballPos.x, c.pos.y - state.ballPos.y),
+          )[0];
+        if (nextReceiver) {
+          applyUserLoggedEvent(state, {
+            type: 'PASS',
+            fromId: carrier.id,
+            toId: nextReceiver.id,
+            ballPos: { ...nextReceiver.pos },
+          });
+          manualOverridePhase = true;
+        }
+      } else if (ev.type === 'LINE_BREAK') {
+        applyUserLoggedEvent(state, {
+          type: 'LINE_BREAK',
+          carrierId: carrier.id,
+          ballPos: { ...state.ballPos },
+        });
+        manualOverridePhase = true;
+      } else if (ev.type === 'TURNOVER') {
+        const newPoss = attTeam === 'A' ? 'B' : 'A';
+        applyUserLoggedEvent(state, {
+          type: 'TURNOVER',
+          newPossession: newPoss,
+          ballPos: { ...state.ballPos },
+        });
+        const newCarrier = state.players
+          .filter((p) => p.team === newPoss)
+          .sort(
+            (a, c) =>
+              Math.hypot(a.pos.x - state.ballPos.x, a.pos.y - state.ballPos.y) -
+              Math.hypot(c.pos.x - state.ballPos.x, c.pos.y - state.ballPos.y),
+          )[0];
+        if (newCarrier) state.ballCarrierId = newCarrier.id;
+        manualOverridePhase = true;
+      }
+      lastAnchorRefresh = tSec;
+    }
+
+    // 3. Respect user-logged / voice-parsed attacking trajectories (`userLocked`)
+    for (const agent of state.players) {
+      if (agent.team === 'A' && !params.freeMode && !manualOverridePhase) {
+        const locked = isUserLockedSegment(params.tracks, agent.jersey, tSec);
+        agent.userLocked = locked;
+        if (locked) {
+          const sample = sampleTrackAt(params.tracks, agent.jersey, tSec, getHomeBase(agent.jersey));
+          agent.pos = normToSpatial(sample.pos);
+          // Convert horizontal norm velocity -> spatial m/s
+          agent.vel = {
+            x: (sample.velNorm.y / 0.9) * 70,
+            y: (sample.velNorm.x / 0.8) * 100,
+          };
+        }
+      } else {
+        agent.userLocked = false;
+      }
+    }
+
+    // Refresh tactical anchors every ~0.5s in open play
+    if (tSec - lastAnchorRefresh >= 0.48) {
+      updateTacticalAnchors(state);
+      lastAnchorRefresh = tSec;
+    }
+
+    // 4. Advance all unlocked players via kinematic steering + separation + stamina
+    if (step > 0) {
+      stepSimulationTick(state, dt);
+    }
+
+    // 5. Realistic 0.25s defender hesitation/bite on dummy_behind_back / screen_skip_pass
+    const decoyNorm = activeDecoy ? activeDecoy.decoyPos : null;
+    const decoySpatial = decoyNorm ? normToSpatial(decoyNorm) : null;
+    const homeSnap: Record<number, SpatialAgentSnapshot> = {};
+    const awaySnap: Record<number, SpatialAgentSnapshot> = {};
+
+    for (const agent of state.players) {
+      const posNorm = spatialToNorm(agent.pos);
+      const velNorm = spatialVelToNorm(agent.vel);
+      let isHesitating = false;
+
+      if (agent.team === 'B' && activeDecoy && decoySpatial && agent.dynamicRole !== 'DEF_PENDULUM_DEEP') {
+        const distM = Math.hypot(agent.pos.x - decoySpatial.x, agent.pos.y - decoySpatial.y);
+        if (distM < 18) {
+          const factor = computeDecoyHesitationFactor(
+            tSec - activeDecoy.hesitationStartSec,
+            DEFENDER_DECOY_HESITATION_SEC,
+          );
+          if (isHesitationWindow) {
+            isHesitating = true;
+            // Subtle visible bite pull toward decoy runner during the 0.25s window
+            agent.pos.x += (decoySpatial.x - agent.pos.x) * 0.14;
+            agent.pos.y += (decoySpatial.y - agent.pos.y) * 0.14;
+          } else if (factor < 1) {
+            agent.pos.x += (decoySpatial.x - agent.pos.x) * (1 - factor) * 0.05;
+            agent.pos.y += (decoySpatial.y - agent.pos.y) * (1 - factor) * 0.05;
+          }
+        }
+      }
+
+      const speedMps = isHesitating ? 0.6 : Math.hypot(agent.vel.x, agent.vel.y);
+      const ballNormNow = spatialToNorm(state.ballPos);
+      const headingRad =
+        Math.hypot(velNorm.x, velNorm.y) > 0.004
+          ? Math.atan2(velNorm.y, velNorm.x)
+          : Math.atan2(ballNormNow.y - posNorm.y, ballNormNow.x - posNorm.x);
+
+      const snap: SpatialAgentSnapshot = {
+        x: posNorm.x,
+        y: posNorm.y,
+        vx: velNorm.x,
+        vy: velNorm.y,
+        speedMps,
+        headingRad,
+        dynamicRole: agent.dynamicRole,
+        stamina: agent.stamina,
+        isLocked: agent.lockTimer > 0,
+        isHesitating,
+        userLocked: agent.userLocked,
+      };
+      if (agent.team === 'A') homeSnap[agent.jersey] = snap;
+      else awaySnap[agent.jersey] = snap;
+    }
+
+    const gainlineNorm = spatialToNorm({ x: 35, y: state.gainlineY }).x;
+    const ballNormFinal = spatialToNorm(state.ballPos);
+
+    snapshots.push({
+      timeSec: tSec,
+      phase: state.phase,
+      possession: state.possession,
+      gainlineX: gainlineNorm,
+      ballX: ballNormFinal.x,
+      ballY: ballNormFinal.y,
+      ballCarrierId: state.ballCarrierId,
+      ruckPos: state.ruckPos ? spatialToNorm(state.ruckPos) : null,
+      home: homeSnap,
+      away: awaySnap,
+    });
+  }
+
+  return { dt, snapshots };
+}
+
+function interpolateAgentSnap(
+  a: SpatialAgentSnapshot,
+  b: SpatialAgentSnapshot,
+  alpha: number,
+): SpatialAgentSnapshot {
+  // Shortest-angle heading interpolation
+  let dHead = b.headingRad - a.headingRad;
+  while (dHead > Math.PI) dHead -= Math.PI * 2;
+  while (dHead < -Math.PI) dHead += Math.PI * 2;
+  return {
+    x: a.x + (b.x - a.x) * alpha,
+    y: a.y + (b.y - a.y) * alpha,
+    vx: a.vx + (b.vx - a.vx) * alpha,
+    vy: a.vy + (b.vy - a.vy) * alpha,
+    speedMps: a.speedMps + (b.speedMps - a.speedMps) * alpha,
+    headingRad: a.headingRad + dHead * alpha,
+    dynamicRole: alpha < 0.5 ? a.dynamicRole : b.dynamicRole,
+    stamina: a.stamina + (b.stamina - a.stamina) * alpha,
+    isLocked: a.isLocked || b.isLocked,
+    isHesitating: a.isHesitating || b.isHesitating,
+    userLocked: a.userLocked || b.userLocked,
+  };
+}
+
+function sampleSpatialSnapshot(
+  timeline: DronePlayTimeline,
+  tSec: number,
+): SpatialTimelineSnapshot | null {
+  const snaps = timeline.spatialSnapshots;
+  if (!snaps || snaps.length === 0) return null;
+  if (snaps.length === 1 || tSec <= 0) return snaps[0];
+  const lastIdx = snaps.length - 1;
+  if (tSec >= snaps[lastIdx].timeSec) return snaps[lastIdx];
+  const rawIdx = tSec / Math.max(0.001, timeline.spatialDtSec);
+  const idx0 = clamp(Math.floor(rawIdx), 0, lastIdx - 1);
+  const idx1 = idx0 + 1;
+  const s0 = snaps[idx0];
+  const s1 = snaps[idx1];
+  const alpha = clamp((tSec - s0.timeSec) / Math.max(0.001, s1.timeSec - s0.timeSec), 0, 1);
+
+  const home: Record<number, SpatialAgentSnapshot> = {};
+  const away: Record<number, SpatialAgentSnapshot> = {};
+  for (let j = 1; j <= 15; j++) {
+    if (s0.home[j] && s1.home[j]) home[j] = interpolateAgentSnap(s0.home[j], s1.home[j], alpha);
+    if (s0.away[j] && s1.away[j]) away[j] = interpolateAgentSnap(s0.away[j], s1.away[j], alpha);
+  }
+  return {
+    timeSec: tSec,
+    phase: alpha < 0.5 ? s0.phase : s1.phase,
+    possession: alpha < 0.5 ? s0.possession : s1.possession,
+    gainlineX: s0.gainlineX + (s1.gainlineX - s0.gainlineX) * alpha,
+    ballX: s0.ballX + (s1.ballX - s0.ballX) * alpha,
+    ballY: s0.ballY + (s1.ballY - s0.ballY) * alpha,
+    ballCarrierId: alpha < 0.5 ? s0.ballCarrierId : s1.ballCarrierId,
+    ruckPos: alpha < 0.5 ? s0.ruckPos : s1.ruckPos,
+    home,
+    away,
+  };
+}
+
+/**
+ * Builds a live 15v15 spatial simulation timeline straight from any starting setup
+ * (scrum, lineout, kickoff, open play) — even with no voice play loaded yet.
+ */
+export function buildFreeSpatialTimeline(
+  startStep: PlayStep,
+  opts: BuildDroneOptions = {},
+): DronePlayTimeline {
+  const ruckTempo: RuckTempoMode = opts.ruckTempo ?? 'normal';
+  const defenceMode: DroneDefenceMode = opts.defenceMode ?? 'drift';
+  const attackStructure: AttackStructure = opts.attackStructure ?? '1-3-3-1';
+  const totalDurationSec = 10.0;
+  const initialPlayers: PlayStepPlayer[] = startStep.players.map((p) => ({ ...p }));
+  const startCarrierJersey =
+    startStep.ball.carrierId && startStep.ball.carrierId.startsWith('home-')
+      ? Number(startStep.ball.carrierId.replace('home-', ''))
+      : 9;
+
+  const baked = bakeSpatialTimeline({
+    initialPlayers,
+    startBallNorm: { x: startStep.ball.x, y: startStep.ball.y },
+    startCarrierJersey,
+    totalDurationSec,
+    attackStructure,
+    defenseSystem: toDefenseSystem(defenceMode),
+    tracks: {},
+    ballEvents: [],
+    ruckEvents: [],
+    decoyWindows: [],
+    loggedEvents: opts.loggedEvents ?? [],
+    freeMode: true,
+  });
+
+  return {
+    totalDurationSec,
+    ruckTempo,
+    defenceMode,
+    attackStructure,
+    initialPlayers,
+    tracks: {},
+    ballEvents: [],
+    ruckEvents: [],
+    decoyWindows: [],
+    preReleaseEvents: [],
+    phases: [],
+    playerCues: [],
+    defenders: [],
+    callouts: [],
+    spatialDtSec: baked.dt,
+    spatialSnapshots: baked.snapshots,
+  };
 }
 
 function getCursorPos(
@@ -392,6 +923,7 @@ export function buildDronePlayTimeline(
 ): DronePlayTimeline {
   const ruckTempo: RuckTempoMode = opts.ruckTempo ?? 'normal';
   const defenceMode: DroneDefenceMode = opts.defenceMode ?? 'drift';
+  const attackStructure: AttackStructure = opts.attackStructure ?? '1-3-3-1';
   const ruckClearDuration = RUCK_TEMPO_SECONDS[ruckTempo];
 
   const initialPlayers: PlayStepPlayer[] = startStep.players.map((p) => ({ ...p }));
@@ -1541,7 +2073,27 @@ export function buildDronePlayTimeline(
     tracks[j] = filled;
   }
 
-  // Build 6 toggleable defender markers (pillar, post, guard, midfield, edge, backfield)
+  // Build full 15v15 spatial simulation timeline using rugbySpatialEngine
+  const startCarrierJersey =
+    startStep.ball.carrierId && startStep.ball.carrierId.startsWith('home-')
+      ? Number(startStep.ball.carrierId.replace('home-', ''))
+      : 9;
+  const bakedSpatial = bakeSpatialTimeline({
+    initialPlayers,
+    startBallNorm: { x: startStep.ball.x, y: startStep.ball.y },
+    startCarrierJersey,
+    totalDurationSec,
+    attackStructure,
+    defenseSystem: toDefenseSystem(defenceMode),
+    tracks,
+    ballEvents,
+    ruckEvents,
+    decoyWindows,
+    loggedEvents: opts.loggedEvents ?? [],
+    freeMode: false,
+  });
+
+  // Build legacy defender specs list for metadata compatibility
   const attackLineX = getBase(10).x + metersToNormX(6.5);
   const startY = startStep.ball.y;
   const openSign = startY <= 0.5 ? 1 : -1;
@@ -1558,6 +2110,7 @@ export function buildDronePlayTimeline(
     totalDurationSec,
     ruckTempo,
     defenceMode,
+    attackStructure,
     initialPlayers,
     tracks,
     ballEvents,
@@ -1568,6 +2121,8 @@ export function buildDronePlayTimeline(
     playerCues,
     defenders,
     callouts,
+    spatialDtSec: bakedSpatial.dt,
+    spatialSnapshots: bakedSpatial.snapshots,
   };
 }
 
@@ -1590,66 +2145,121 @@ export function evaluateDroneTimelineAtTime(
   }
   const getBase = (j: number): Vec2 => basePosMap.get(j) ?? { x: 0.45, y: 0.5 };
 
+  // Sample 15v15 spatial simulation snapshot at current timestamp
+  const spatialSnap = sampleSpatialSnapshot(timeline, timeSec);
+  const isFreeSpatial = timeline.ballEvents.length === 0 && spatialSnap !== null;
+
   // 1. Evaluate ball state
-  let ballX = timeline.initialPlayers[0]?.x ?? 0.5;
-  let ballY = timeline.initialPlayers[0]?.y ?? 0.5;
+  let ballX = spatialSnap?.ballX ?? (timeline.initialPlayers[0]?.x ?? 0.5);
+  let ballY = spatialSnap?.ballY ?? (timeline.initialPlayers[0]?.y ?? 0.5);
   let ballZ = 0;
-  let carrierId: string | null = null;
+  let carrierId: string | null = spatialSnap?.ballCarrierId ?? null;
   let inFlight = false;
   let flightKind: BallFlightPhysicsKind | null = null;
 
-  for (const ev of timeline.ballEvents) {
-    if (timeSec >= ev.startSec && timeSec <= ev.endSec) {
-      if (ev.kind === 'hold' && ev.carrierJersey !== undefined) {
-        const p = sampleTrackAt(timeline.tracks, ev.carrierJersey, timeSec, getBase(ev.carrierJersey));
-        ballX = clamp(p.pos.x + 0.011, 0.04, 0.96);
-        ballY = clamp(p.pos.y + 0.005, 0.04, 0.96);
-        ballZ = 0;
-        carrierId = `home-${ev.carrierJersey}`;
-      } else if (ev.kind === 'flight' && ev.bezier && ev.flightKind) {
-        const span = Math.max(0.01, ev.endSec - ev.startSec);
-        const uRaw = clamp((timeSec - ev.startSec) / span, 0, 1);
-        const uPos = ev.flightKind === 'grubber' ? evaluateGrubberProgress(uRaw) : uRaw;
-        const pos = evalCubicBezier(ev.bezier, uPos);
-        ballX = pos.x;
-        ballY = pos.y;
-        ballZ = evaluateBallArcZ(uRaw, ev.flightKind, ev.peakZ);
-        carrierId = null;
-        inFlight = true;
-        flightKind = ev.flightKind;
-      } else if (ev.kind === 'ruck') {
-        const r = timeline.ruckEvents.find((rk) => timeSec >= rk.legDriveEndSec && timeSec <= rk.clearSec);
-        ballX = r ? r.x : ballX;
-        ballY = r ? r.y : ballY;
-        ballZ = 0;
-        carrierId = null;
+  if (!isFreeSpatial) {
+    for (const ev of timeline.ballEvents) {
+      if (timeSec >= ev.startSec && timeSec <= ev.endSec) {
+        if (ev.kind === 'hold' && ev.carrierJersey !== undefined) {
+          const p = sampleTrackAt(timeline.tracks, ev.carrierJersey, timeSec, getBase(ev.carrierJersey));
+          ballX = clamp(p.pos.x + 0.011, 0.04, 0.96);
+          ballY = clamp(p.pos.y + 0.005, 0.04, 0.96);
+          ballZ = 0;
+          carrierId = `home-${ev.carrierJersey}`;
+        } else if (ev.kind === 'flight' && ev.bezier && ev.flightKind) {
+          const span = Math.max(0.01, ev.endSec - ev.startSec);
+          const uRaw = clamp((timeSec - ev.startSec) / span, 0, 1);
+          const uPos = ev.flightKind === 'grubber' ? evaluateGrubberProgress(uRaw) : uRaw;
+          const pos = evalCubicBezier(ev.bezier, uPos);
+          ballX = pos.x;
+          ballY = pos.y;
+          ballZ = evaluateBallArcZ(uRaw, ev.flightKind, ev.peakZ);
+          carrierId = null;
+          inFlight = true;
+          flightKind = ev.flightKind;
+        } else if (ev.kind === 'ruck') {
+          const r = timeline.ruckEvents.find((rk) => timeSec >= rk.legDriveEndSec && timeSec <= rk.clearSec);
+          ballX = r ? r.x : ballX;
+          ballY = r ? r.y : ballY;
+          ballZ = 0;
+          carrierId = null;
+        }
+        break;
       }
-      break;
     }
+  }
+
+  // If spatial engine triggered a manual TURNOVER/RUCK/LINE_BREAK, prefer its live ball state
+  if (
+    spatialSnap &&
+    (spatialSnap.phase === 'TURNOVER' ||
+      spatialSnap.phase === 'LINE_BREAK' ||
+      (spatialSnap.phase === 'RUCK_FORMING' && !timeline.ruckEvents.some((r) => timeSec >= r.contactSec && timeSec <= r.clearSec)))
+  ) {
+    ballX = spatialSnap.ballX;
+    ballY = spatialSnap.ballY;
+    ballZ = 0;
+    carrierId = spatialSnap.ballCarrierId;
+    inFlight = false;
+    flightKind = null;
   }
 
   // 2. Active phase, ruck, decoy, callout
   const activePhase =
     timeline.phases.find((ph) => timeSec >= ph.startSec && timeSec <= ph.endSec) ??
     timeline.phases[timeline.phases.length - 1];
-  const activeRuck =
-    timeline.ruckEvents.find((r) => timeSec >= r.contactSec && timeSec <= r.clearSec) ?? null;
+  const activeRuck: DroneRuckEvent | null =
+    timeline.ruckEvents.find((r) => timeSec >= r.contactSec && timeSec <= r.clearSec) ??
+    (spatialSnap?.phase === 'RUCK_FORMING' && spatialSnap.ruckPos
+      ? {
+          ruckIndex: 0,
+          phaseNumber: activePhase?.phaseNumber ?? 1,
+          x: spatialSnap.ruckPos.x,
+          y: spatialSnap.ruckPos.y,
+          contactSec: timeSec,
+          legDriveEndSec: timeSec,
+          cleanArrivalSec: timeSec,
+          clearSec: timeSec + 2.0,
+          cleanerJerseys: [],
+        }
+      : null);
   const activeDecoy =
     timeline.decoyWindows.find((d) => timeSec >= d.hesitationStartSec && timeSec <= d.catchSec + 0.15) ??
     null;
   const activeCallout =
     timeline.callouts.find((c) => timeSec >= c.startSec && timeSec <= c.endSec) ?? null;
 
-  // 3. Evaluate all 15 attacking players with smooth directional shoulder heading & trails
+  // 3. Evaluate all 15 attacking players (respecting userLocked voice trajectories + live spatial roles)
   const players: DronePlayerFrame[] = [];
   for (let j = 1; j <= 15; j++) {
-    const sample = sampleTrackAt(timeline.tracks, j, timeSec, getBase(j));
-    const speedMag = Math.hypot(sample.velNorm.x, sample.velNorm.y);
-    let headingRad = speedMag > 0.004 ? Math.atan2(sample.velNorm.y, sample.velNorm.x) : 0;
+    const sp = spatialSnap?.home[j];
+    const hasTrack = Boolean(timeline.tracks[j] && timeline.tracks[j].length > 0);
+    const sample = hasTrack
+      ? sampleTrackAt(timeline.tracks, j, timeSec, getBase(j))
+      : null;
+    const useSpatialPos =
+      Boolean(sp) &&
+      (isFreeSpatial ||
+        spatialSnap?.phase === 'TURNOVER' ||
+        spatialSnap?.phase === 'LINE_BREAK' ||
+        !sample);
 
-    // Face ball smoothly when waiting/receiving in flight if slow
+    const px = useSpatialPos && sp ? sp.x : (sample?.pos.x ?? getBase(j).x);
+    const py = useSpatialPos && sp ? sp.y : (sample?.pos.y ?? getBase(j).y);
+    const vx = useSpatialPos && sp ? sp.vx : (sample?.velNorm.x ?? 0);
+    const vy = useSpatialPos && sp ? sp.vy : (sample?.velNorm.y ?? 0);
+    const speedMps = useSpatialPos && sp ? sp.speedMps : (sample?.speedMps ?? 0);
+
+    const speedMag = Math.hypot(vx, vy);
+    let headingRad =
+      useSpatialPos && sp
+        ? sp.headingRad
+        : speedMag > 0.004
+          ? Math.atan2(vy, vx)
+          : 0;
+
     if (inFlight && speedMag < 0.008) {
-      headingRad = Math.atan2(ballY - sample.pos.y, ballX - sample.pos.x);
+      headingRad = Math.atan2(ballY - py, ballX - px);
     }
 
     const isSpotlight = spotlightJersey === j;
@@ -1662,7 +2272,13 @@ export function evaluateDroneTimelineAtTime(
       trail = [];
       for (let i = steps; i >= 1; i--) {
         const ts = Math.max(0, timeSec - (lookback * i) / steps);
-        const pt = sampleTrackAt(timeline.tracks, j, ts, getBase(j)).pos;
+        const pt =
+          useSpatialPos
+            ? (() => {
+                const sPt = sampleSpatialSnapshot(timeline, ts)?.home[j];
+                return sPt ? { x: sPt.x, y: sPt.y } : getBase(j);
+              })()
+            : sampleTrackAt(timeline.tracks, j, ts, getBase(j)).pos;
         trail.push({
           x: pt.x,
           y: pt.y,
@@ -1675,14 +2291,18 @@ export function evaluateDroneTimelineAtTime(
       id: `home-${j}`,
       team: 'home',
       jersey: j,
-      x: sample.pos.x,
-      y: sample.pos.y,
-      vx: sample.velNorm.x,
-      vy: sample.velNorm.y,
-      speedMps: sample.speedMps,
+      x: px,
+      y: py,
+      vx,
+      vy,
+      speedMps,
       headingRad,
-      role: sample.role,
-      isDecoy: sample.isDecoy,
+      role: sample?.role ?? (sp ? sp.dynamicRole : 'Support'),
+      dynamicRole: sp?.dynamicRole,
+      stamina: sp?.stamina,
+      isLocked: sp?.isLocked ?? false,
+      userLocked: sp?.userLocked ?? false,
+      isDecoy: sample?.isDecoy ?? false,
       isHesitating: false,
       isSpotlight,
       isDimmed,
@@ -1690,84 +2310,50 @@ export function evaluateDroneTimelineAtTime(
     });
   }
 
-  // 4. Evaluate 6 toggleable defender markers (tracking hips, ruck pillar/post/guard, 0.25s decoy bite)
+  // 4. Evaluate all 15 defenders from the spatial engine (backfield pendulum, pillar/post, jackal, drift/blitz)
   const defenders: DronePlayerFrame[] = [];
-  if (defenceMode !== 'off') {
-    const carrierPos = { x: ballX, y: ballY };
-    const isHesitationWindow =
-      activeDecoy !== null &&
-      timeSec >= activeDecoy.hesitationStartSec &&
-      timeSec <= activeDecoy.hesitationEndSec;
+  if (defenceMode !== 'off' && spatialSnap) {
+    for (let j = 1; j <= 15; j++) {
+      const sp = spatialSnap.away[j];
+      if (!sp) continue;
 
-    for (let i = 0; i < timeline.defenders.length; i++) {
-      const def = timeline.defenders[i];
-      const baseLineX = activeRuck
-        ? activeRuck.x + metersToNormX(2.2)
-        : carrierPos.x + metersToNormX(defenceMode === 'rush' ? 3.8 : defenceMode === 'hold' ? 6.2 : 5.4);
-
-      let targetX = baseLineX;
-      let targetY = clamp(carrierPos.y + metersToNormY(def.baseLateralOffsetMeters), 0.08, 0.92);
-
-      if (def.role === 'backfield') {
-        targetX = clamp(carrierPos.x + metersToNormX(18), 0.2, 0.93);
-        targetY = clamp(0.5 + (carrierPos.y - 0.5) * 0.45, 0.2, 0.8);
-      } else if (activeRuck) {
-        // Fold tightly into pillar / post / guard around breakdown
-        targetX = activeRuck.x + metersToNormX(1.6 + Math.max(0, i - 1) * 0.5);
-        targetY = clamp(
-          activeRuck.y + metersToNormY(def.role === 'pillar' ? -2.0 : def.role === 'post' ? 2.2 : def.baseLateralOffsetMeters * 0.72),
-          0.08,
-          0.92,
-        );
-      } else {
-        // Mode-specific behaviour
-        if (defenceMode === 'rush') {
-          targetX = carrierPos.x + metersToNormX(2.6 + i * 0.35);
-          targetY = clamp(carrierPos.y + metersToNormY(def.baseLateralOffsetMeters * 0.9), 0.08, 0.92);
-        } else if (defenceMode === 'drift') {
-          const slideBias = Math.sign(def.baseLateralOffsetMeters || 1) * metersToNormY(2.4);
-          targetY = clamp(carrierPos.y + metersToNormY(def.baseLateralOffsetMeters) + slideBias * (timeSec / Math.max(1, timeline.totalDurationSec)), 0.08, 0.92);
-        }
-      }
-
-      // Realistic 0.25s hesitation/bite on dummy_behind_back or screen_skip_pass
-      let isHesitating = false;
-      if (activeDecoy && def.role !== 'backfield') {
-        const distToDecoy = distMeters({ x: targetX, y: targetY }, activeDecoy.decoyPos);
-        if (distToDecoy < 18) {
-          const factor = computeDecoyHesitationFactor(
-            timeSec - activeDecoy.hesitationStartSec,
-            DEFENDER_DECOY_HESITATION_SEC,
-          );
-          if (isHesitationWindow) {
-            // Pull defender momentarily toward decoy runner during bite window
-            isHesitating = true;
-            targetX = targetX + (activeDecoy.decoyPos.x - targetX) * 0.42;
-            targetY = targetY + (activeDecoy.decoyPos.y - targetY) * 0.45;
-          } else {
-            // Recover slightly slower right after bite
-            targetX = targetX + (activeDecoy.decoyPos.x - targetX) * (1 - factor) * 0.35;
+      let trail: DroneTrailPoint[] | undefined;
+      if (showTrails) {
+        const lookback = 0.9;
+        const steps = 6;
+        trail = [];
+        for (let i = steps; i >= 1; i--) {
+          const ts = Math.max(0, timeSec - (lookback * i) / steps);
+          const sPt = sampleSpatialSnapshot(timeline, ts)?.away[j];
+          if (sPt) {
+            trail.push({
+              x: sPt.x,
+              y: sPt.y,
+              alpha: (1 - i / (steps + 1)) * 0.28,
+            });
           }
         }
       }
 
-      // Keep defenders smoothly tracking left toward attack
-      const headingRad = Math.atan2(carrierPos.y - targetY, carrierPos.x - targetX);
       defenders.push({
-        id: def.id,
+        id: `away-${j}`,
         team: 'away',
-        jersey: i + 1,
-        x: clamp(targetX, 0.06, 0.94),
-        y: clamp(targetY, 0.06, 0.94),
-        vx: 0,
-        vy: 0,
-        speedMps: isHesitating ? 0.6 : defenceMode === 'rush' ? 6.4 : 4.2,
-        headingRad,
-        role: def.role,
+        jersey: j,
+        x: clamp(sp.x, 0.04, 0.96),
+        y: clamp(sp.y, 0.04, 0.96),
+        vx: sp.vx,
+        vy: sp.vy,
+        speedMps: sp.speedMps,
+        headingRad: sp.headingRad,
+        role: sp.dynamicRole,
+        dynamicRole: sp.dynamicRole,
+        stamina: sp.stamina,
+        isLocked: sp.isLocked,
         isDecoy: false,
-        isHesitating,
+        isHesitating: sp.isHesitating,
         isSpotlight: false,
         isDimmed: spotlightJersey !== null,
+        trail,
       });
     }
   }
@@ -1778,9 +2364,15 @@ export function evaluateDroneTimelineAtTime(
   if (spotlightJersey !== null) {
     spotlightCurve = [];
     const samples = 48;
+    const hasTrack = Boolean(timeline.tracks[spotlightJersey]?.length);
     for (let i = 0; i <= samples; i++) {
       const ts = (timeline.totalDurationSec * i) / samples;
-      spotlightCurve.push(sampleTrackAt(timeline.tracks, spotlightJersey, ts, getBase(spotlightJersey)).pos);
+      if (hasTrack && !isFreeSpatial) {
+        spotlightCurve.push(sampleTrackAt(timeline.tracks, spotlightJersey, ts, getBase(spotlightJersey)).pos);
+      } else {
+        const sPt = sampleSpatialSnapshot(timeline, ts)?.home[spotlightJersey];
+        if (sPt) spotlightCurve.push({ x: sPt.x, y: sPt.y });
+      }
     }
     spotlightCue =
       timeline.playerCues.find(
@@ -1790,10 +2382,20 @@ export function evaluateDroneTimelineAtTime(
       null;
   }
 
+  const phaseLabel =
+    spatialSnap?.phase === 'LINE_BREAK'
+      ? 'LINE BREAK · Intercept Pursuit'
+      : spatialSnap?.phase === 'TURNOVER'
+        ? `TURNOVER · ${spatialSnap.possession === 'B' ? 'Defence Counter' : 'Attack Regained'}`
+        : activeCallout?.text ?? activePhase?.label ?? `${timeline.attackStructure} Spatial Sim`;
+
   return {
     timeSec,
     phaseNumber: activePhase?.phaseNumber ?? 1,
-    label: activeCallout?.text ?? activePhase?.label ?? 'Live Play',
+    label: phaseLabel,
+    gamePhase: spatialSnap?.phase,
+    possession: spatialSnap?.possession,
+    gainlineX: spatialSnap?.gainlineX,
     players,
     defenders,
     ball: {
